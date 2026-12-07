@@ -222,6 +222,84 @@ class EntryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_entry(self.listeners, proxies)
 
+    def test_shared_groups_are_verified_once_and_hidden_invalid_paths_rejected(self):
+        class CountingProxies(dict):
+            reads = 0
+
+            def get(self, *args):
+                self.reads += 1
+                return super().get(*args)
+
+        proxies = CountingProxies({'leaf': {'type': 'Vless'}})
+        child = 'leaf'
+        for level in range(20):
+            name = f'group-{level}'
+            proxies[name] = dict(type='Selector', now=child, all=[child, child])
+            child = name
+        listeners = [{**self.listeners[0], 'proxy': child}]
+        validate_entry(listeners, proxies)
+        self.assertEqual(proxies.reads, len(proxies))
+        proxies['group-0']['all'].append('DIRECT')
+        with self.assertRaises(ValueError):
+            validate_entry(listeners, proxies)
+        proxies['group-0']['all'] = [child]
+        proxies['group-0']['now'] = child
+        with self.assertRaises(ValueError):
+            validate_entry(listeners, proxies)
+
+
+class ListenerCacheTests(unittest.TestCase):
+    def test_cached_metadata_never_caches_live_proxy_safety(self):
+        import guard
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory, 'config.yaml')
+            listeners = [dict(port=7893, listen='127.0.0.1', type='mixed', proxy='secure')]
+            config.write_text(json.dumps(listeners))
+            def parse(command, **kwargs):
+                return SimpleNamespace(returncode=0, stdout=config.read_text())
+            proxies = {'secure': dict(type='Selector', now='node', all=['node']),
+                       'node': dict(type='Vless')}
+            with patch('guard.CLASH_CONFIG', config), patch('guard.managed_mihomo.selected', return_value=False), patch('guard.subprocess.run', side_effect=parse) as parser, patch('guard.clash_proxies', return_value=proxies) as live:
+                self.assertTrue(guard.inspect_entry())
+                proxies['node']['type'] = 'Direct'
+                with self.assertRaises(ValueError):
+                    guard.inspect_entry()
+                self.assertEqual(parser.call_count, 1)
+                self.assertEqual(live.call_count, 2)
+        guard.listener_json.cache_clear()
+
+    def test_cache_tracks_file_replacement_and_returns_independent_metadata(self):
+        import guard
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory, 'config.yaml')
+            config.write_text('[{"proxy":"one"}]')
+            def parse(command, **kwargs):
+                return SimpleNamespace(returncode=0, stdout=config.read_text())
+            with patch('guard.CLASH_CONFIG', config), patch('guard.managed_mihomo.selected', return_value=False), patch('guard.subprocess.run', side_effect=parse) as parser:
+                first = guard.entry_listeners()
+                first[0]['proxy'] = 'changed by caller'
+                self.assertEqual(guard.entry_listeners()[0]['proxy'], 'one')
+                self.assertEqual(parser.call_count, 1)
+                replacement = config.with_suffix('.new')
+                replacement.write_text('[{"proxy":"two"}]')
+                replacement.replace(config)
+                self.assertEqual(guard.entry_listeners()[0]['proxy'], 'two')
+                self.assertEqual(parser.call_count, 2)
+        guard.listener_json.cache_clear()
+
+    def test_config_change_during_parse_fails_closed(self):
+        import guard
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory, 'config.yaml')
+            config.write_text('before')
+            def parse(command, **kwargs):
+                config.write_text('changed during parsing')
+                return SimpleNamespace(returncode=0, stdout='[]')
+            with patch('guard.CLASH_CONFIG', config), patch('guard.managed_mihomo.selected', return_value=False), patch('guard.subprocess.run', side_effect=parse):
+                with self.assertRaisesRegex(ValueError, '配置发生变化'):
+                    guard.entry_listeners()
+        guard.listener_json.cache_clear()
+
 
 class TunStateTests(unittest.TestCase):
     def setUp(self):
@@ -636,6 +714,37 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    async def test_response_timeout_retries_without_closing_healthy_stream(self):
+        app = Application()
+        app.gate = self.gate
+        app.firewall_ok = True
+        self.gate.healthy()
+        generation = self.gate.generation
+        reader, writer = await self.connect()
+        retried = asyncio.Event()
+        release = asyncio.Event()
+        async def proxy(port, retry=False):
+            if not retry:
+                return ProxyFailure('response timeout', 'curl_exit=28', request_timeout=True)
+            retried.set()
+            await release.wait()
+            return None
+        with patch('guard.entry_probe', return_value=None), patch('guard.curl_probe', side_effect=proxy):
+            task = asyncio.create_task(app.monitor())
+            try:
+                await asyncio.wait_for(retried.wait(), 1)
+                writer.write(b'alive')
+                await writer.drain()
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(5), 1), b'alive')
+                release.set()
+                await asyncio.sleep(0.01)
+                self.assertEqual(self.gate.generation, generation)
+                self.assertTrue(self.gate.permitted())
+            finally:
+                writer.close()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
 
 class ProxyProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_timeout_after_connect_and_before_tls_is_retryable(self):
@@ -652,6 +761,7 @@ class ProxyProbeTests(unittest.IsolatedAsyncioTestCase):
                 with patch('guard.asyncio.create_subprocess_exec', return_value=process) as spawn:
                     failure = await curl_probe(7893, retry=True)
                 self.assertEqual(failure.tls_timeout, retryable)
+                self.assertEqual(failure.request_timeout, result == 28 and output == b'200 1.150000 000')
                 args = spawn.call_args.args
                 self.assertEqual(args[args.index('--connect-timeout') + 1], '4')
                 self.assertIn(f'curl_exit={result}', failure.detail)

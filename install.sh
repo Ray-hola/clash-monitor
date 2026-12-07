@@ -14,6 +14,8 @@ libc.renamex_np.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_uint32]
 libc.renamex_np.restype=ctypes.c_int
 prepared=[]
 names=['Clash Monitor.app','Clash Monitor Checks.app','Claude Gateway.app']
+legacy={'Clash Monitor.app':'Clash for Claude.app',
+        'Clash Monitor Checks.app':'Clash for Claude Checks.app'}
 if os.environ.get('CFC_CHROMIUM_APP'):
     names.append('Clash Chromium.app')
 for name in names:
@@ -23,9 +25,13 @@ for name in names:
     prepared.append((name,stage))
 for name,stage in prepared:
     target=destination/name
-    if target.exists():
-        if libc.renamex_np(os.fsencode(target),os.fsencode(stage),2):
+    current=target
+    if not current.exists() and name in legacy:
+        current=destination/legacy[name]
+    if current.exists():
+        if libc.renamex_np(os.fsencode(current),os.fsencode(stage),2):
             raise OSError(ctypes.get_errno(),'atomic app replacement failed')
+        if current!=target:os.rename(current,target)
         os.rename(stage,backup/name)
     else:os.rename(stage,target)
     print('Installed: '+str(target))

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import ctypes
 import fcntl
+from functools import lru_cache
 import http.client
 import json
 import logging
@@ -50,6 +51,11 @@ class ProxyFailure(NamedTuple):
     reason: str
     detail: str
     tls_timeout: bool = False
+    request_timeout: bool = False
+
+    @property
+    def retryable(self):
+        return self.tls_timeout or self.request_timeout
 
 
 def error_kind(error):
@@ -157,8 +163,19 @@ def validate_entry(listeners, proxies, port=UPSTREAM_PORT):
         raise ValueError('专用入口未固定到本地代理组')
     allowed = {'vless', 'vmess', 'shadowsocks', 'shadowsocksr', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard', 'ssh', 'socks5', 'http'}
     groups = {'selector', 'fallback', 'urltest', 'loadbalance'}
-    def visit(name, trail):
-        if name in trail or name.upper() in {'DIRECT', 'GLOBAL', 'PASS', 'COMPATIBLE', 'REJECT', 'REJECT-DROP'}:
+    visiting, verified = set(), set()
+    stack = [(entry['proxy'], False)]
+    while stack:
+        name, complete = stack.pop()
+        if not isinstance(name, str):
+            raise ValueError('代理成员无效')
+        if complete:
+            visiting.remove(name)
+            verified.add(name)
+            continue
+        if name in verified:
+            continue
+        if name in visiting or name.upper() in {'DIRECT', 'GLOBAL', 'PASS', 'COMPATIBLE', 'REJECT', 'REJECT-DROP'}:
             raise ValueError('专用入口含直连或循环路径')
         node = proxies.get(name)
         if not isinstance(node, dict):
@@ -168,24 +185,40 @@ def validate_entry(listeners, proxies, port=UPSTREAM_PORT):
             members = node.get('all')
             if not isinstance(members, list) or not members or node.get('now') not in members:
                 raise ValueError('代理组状态不完整')
-            for member in members:
-                visit(member, trail | {name})
+            visiting.add(name)
+            stack.append((name, True))
+            stack.extend((member, False) for member in reversed(members))
         elif kind not in allowed:
             raise ValueError('专用入口包含未知或非代理节点类型')
-    visit(entry['proxy'], set())
+        else:
+            verified.add(name)
+
+
+def listener_stamp(path):
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@lru_cache(maxsize=8)
+def listener_json(path, stamp):
+    # Cache parsing only. Every probe still stats the file and reads live proxies.
+    ruby = ('require "yaml"; require "json"; '
+            'c=YAML.load_file(ARGV[0]); STDOUT.write(JSON.generate(c["listeners"] || []))')
+    p = subprocess.run(['/usr/bin/ruby', '-e', ruby, path],
+                       capture_output=True, text=True, timeout=1)
+    if p.returncode:
+        raise ValueError('无法读取 Clash 专用入口')
+    return p.stdout
 
 
 def entry_listeners():
     if managed_mihomo.selected():
         return json.loads((managed_mihomo.runtime() / 'listeners.json').read_text(encoding='utf-8'))
-    # Only listener metadata is returned from Ruby, never node credentials.
-    ruby = ('require "yaml"; require "json"; '
-            'c=YAML.load_file(ARGV[0]); STDOUT.write(JSON.generate(c["listeners"] || []))')
-    p = subprocess.run(['/usr/bin/ruby', '-e', ruby, str(CLASH_CONFIG)],
-                       capture_output=True, text=True, timeout=1)
-    if p.returncode:
-        raise ValueError('无法读取 Clash 专用入口')
-    return json.loads(p.stdout)
+    stamp = listener_stamp(CLASH_CONFIG)
+    payload = listener_json(str(CLASH_CONFIG), stamp)
+    if listener_stamp(CLASH_CONFIG) != stamp:
+        raise ValueError('检测期间 Clash 专用入口配置发生变化')
+    return json.loads(payload)
 
 
 def clash_proxies():
@@ -443,7 +476,7 @@ async def curl_probe(port, retry=False):
         if p.returncode == 28:
             return ProxyFailure('HTTPS 探测 TLS 握手超时', detail, tls_timeout=True)
         return ProxyFailure('HTTPS 探测 TLS 握手失败', detail)
-    return ProxyFailure('HTTPS 探测目标请求失败', detail)
+    return ProxyFailure('HTTPS 探测目标请求失败', detail, request_timeout=p.returncode == 28)
 
 
 def claude_binary():
@@ -777,7 +810,7 @@ class Application:
             if not self.probe_current(generation):
                 self.good = 0
                 continue
-            if failure and failure.tls_timeout:
+            if failure and failure.retryable:
                 recovering = not self.gate.permitted()
                 action = '保持阻断并自动重试' if recovering else '保持连接并重试'
                 logger.info('%s · %s elapsed_ms=%d · %s',
@@ -786,7 +819,7 @@ class Application:
                 if not self.probe_current(generation):
                     self.good = 0
                     continue
-                if failure and failure.tls_timeout and not recovering:
+                if failure and failure.retryable and not recovering:
                     logger.info('%s · %s elapsed_ms=%d · 重试超时，等待上次健康结果过期',
                                 failure.reason, failure.detail, self.latency)
                     await asyncio.sleep(max(0, self.gate.last_success + PROXY_LEASE - time.monotonic()))

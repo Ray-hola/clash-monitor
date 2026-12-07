@@ -1,7 +1,7 @@
 use reqwest::{redirect::Policy, Client, Proxy};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     path::PathBuf,
     time::{Duration, Instant},
@@ -33,6 +33,15 @@ pub fn client(port: u16) -> Result<Client> {
     } else {
         (2, 5)
     };
+    client_with_timeouts(port, connect, total)
+}
+pub fn verification_client(port: u16) -> Result<Client> {
+    if port == MANAGED_UPSTREAM {
+        return client(port);
+    }
+    client_with_timeouts(port, 4, 8)
+}
+fn client_with_timeouts(port: u16, connect: u64, total: u64) -> Result<Client> {
     if port == 0 {
         return Err("无效网关端口".into());
     }
@@ -284,18 +293,34 @@ fn validate_entry_for_port(listeners: &Value, proxies: &Value, port: u16) -> Res
         entry["proxy"].as_str().ok_or("专用入口缺少代理组")?,
         proxies,
         &mut trail,
+        &mut HashMap::new(),
     )
+    .map(|_| ())
 }
-fn visit(name: &str, proxies: &Value, trail: &mut HashSet<String>) -> Result<()> {
+fn visit(
+    name: &str,
+    proxies: &Value,
+    trail: &mut HashSet<String>,
+    verified: &mut HashMap<String, usize>,
+) -> Result<usize> {
     if trail.len() >= 32
         || matches!(
             name.to_ascii_uppercase().as_str(),
             "DIRECT" | "GLOBAL" | "PASS" | "COMPATIBLE" | "REJECT" | "REJECT-DROP"
         )
-        || !trail.insert(name.into())
+        || trail.contains(name)
     {
         return Err("专用入口存在直连、循环或无效代理路径".into());
     }
+    if let Some(&height) = verified.get(name) {
+        return if trail.len() + height <= 32 {
+            Ok(height)
+        } else {
+            Err("专用入口存在过深的代理路径".into())
+        };
+    }
+    trail.insert(name.into());
+    let mut height = 1;
     let node = &proxies[name];
     let kind = node["type"].as_str().unwrap_or("").to_ascii_lowercase();
     if matches!(
@@ -310,7 +335,9 @@ fn visit(name: &str, proxies: &Value, trail: &mut HashSet<String>) -> Result<()>
             return Err("代理组当前选择无效".into());
         }
         for member in members {
-            visit(member.as_str().ok_or("代理成员无效")?, proxies, trail)?;
+            height = height.max(1 + visit(
+                member.as_str().ok_or("代理成员无效")?, proxies, trail, verified,
+            )?);
         }
     } else if !matches!(
         kind.as_str(),
@@ -330,7 +357,8 @@ fn visit(name: &str, proxies: &Value, trail: &mut HashSet<String>) -> Result<()>
         return Err("包含未知或非代理节点".into());
     }
     trail.remove(name);
-    Ok(())
+    verified.insert(name.into(), height);
+    Ok(height)
 }
 pub async fn inspect_entry() -> Result<()> {
     let managed = managed_root();
@@ -436,6 +464,67 @@ mod tests {
         let mut exposed = listeners.clone();
         exposed[0]["listen"] = json!("0.0.0.0");
         assert!(validate_entry(&exposed, &proxies).is_err());
+    }
+    #[test]
+    fn shared_groups_preserve_cycle_and_depth_limits() {
+        let mut proxies = json!({"leaf":{"type":"Vless"}});
+        let mut child = "leaf".to_owned();
+        for depth in 0..31 {
+            let name = format!("group-{depth}");
+            proxies[&name] = json!({"type":"Selector","now":child,"all":[child,child]});
+            child = name;
+        }
+        let mut listeners = json!([{"port":7893,"listen":"127.0.0.1","type":"mixed","proxy":child}]);
+        assert!(validate_entry(&listeners, &proxies).is_ok());
+        proxies["root"] = json!({"type":"Selector","now":"leaf","all":["leaf",child]});
+        listeners[0]["proxy"] = json!("root");
+        assert!(validate_entry(&listeners, &proxies).is_err());
+        listeners[0]["proxy"] = json!(child);
+        proxies["group-0"]["all"] = json!(["leaf", "DIRECT"]);
+        assert!(validate_entry(&listeners, &proxies).is_err());
+        proxies["group-0"]["all"] = json!(["leaf", child]);
+        assert!(validate_entry(&listeners, &proxies).is_err());
+    }
+
+    #[test]
+    fn memoized_subtree_cannot_bypass_depth_limit() {
+        let mut proxies = json!({"leaf":{"type":"Vless"},
+            "shared":{"type":"Selector","now":"leaf","all":["leaf"]}});
+        let mut child = "shared".to_owned();
+        for depth in 0..30 {
+            let name = format!("deep-{depth}");
+            proxies[&name] = json!({"type":"Selector","now":child,"all":[child]});
+            child = name;
+        }
+        proxies["root"] = json!({"type":"Selector","now":"shared","all":["shared",child]});
+        let listeners = json!([{"port":7893,"listen":"127.0.0.1","type":"mixed","proxy":"root"}]);
+        assert!(validate_entry(&listeners, &proxies).is_err());
+    }
+
+    #[tokio::test]
+    async fn verification_does_not_abort_a_slow_handshake_at_two_seconds() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8];
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 4096);
+            }
+            assert!(request.starts_with(b"CONNECT "));
+            socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            socket.shutdown().await.unwrap();
+        });
+        let client = verification_client(port).unwrap();
+        let start = Instant::now();
+        assert!(text(&client, "https://example.invalid/", 1024).await.is_err());
+        assert!(start.elapsed() >= Duration::from_millis(2400));
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn https_uses_connect_to_explicit_gateway_and_fails_without_fallback() {

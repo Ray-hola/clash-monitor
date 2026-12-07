@@ -100,14 +100,43 @@ pub fn exit_result(data: &Value, source: &str) -> Result<Value> {
         json!({"ok":!domestic,"ip":ip.to_string(),"country":country,"city":data["city"].as_str().unwrap_or(""),"source":source,"mullvad_exit":data["mullvad_exit_ip"]==true}),
     )
 }
+fn trace_exit(body: &str) -> Result<Value> {
+    let mut ip = None;
+    let mut country = None;
+    for line in body.lines() {
+        if let Some(value) = line.strip_prefix("ip=") {
+            if ip.replace(value).is_some() {
+                return Err("出口 IP 字段重复".into());
+            }
+        }
+        if let Some(value) = line.strip_prefix("loc=") {
+            if country.replace(value).is_some() {
+                return Err("出口国家字段重复".into());
+            }
+        }
+    }
+    let country = country.filter(|value| {
+        value.len() == 2 && value.bytes().all(|b| b.is_ascii_uppercase())
+            && !matches!(*value, "XX" | "ZZ")
+    }).ok_or("出口国家未知")?;
+    exit_result(&json!({"ip":ip,"country":country}), "Cloudflare (Claude)")
+}
+
 async fn exit_ip(port: u16) -> Result<Value> {
-    let client = net::client(port)?;
+    let client = net::verification_client(port)?;
     for (source, url) in [
         ("Mullvad", "https://am.i.mullvad.net/json"),
+        ("Cloudflare (Claude)", "https://claude.ai/cdn-cgi/trace"),
         ("IPinfo", "https://ipinfo.io/json"),
     ] {
         if let Ok((status, body)) = net::text(&client, url, net::BODY_LIMIT).await {
             if (200..300).contains(&status) {
+                if source == "Cloudflare (Claude)" {
+                    if let Ok(result) = trace_exit(&body) {
+                        return Ok(result);
+                    }
+                    continue;
+                }
                 if let Ok(data) = serde_json::from_str::<Value>(&body) {
                     if let Ok(result) = exit_result(&data, source) {
                         return Ok(result);
@@ -421,6 +450,17 @@ pub async fn check(port: u16, expected: Option<&str>, env: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_fallback_requires_public_ip_and_known_country() {
+        assert_eq!(trace_exit("ip=1.1.1.1\nloc=US\n").unwrap()["ok"], true);
+        assert_eq!(trace_exit("ip=1.1.1.1\nloc=CN\n").unwrap()["ok"], false);
+        for body in ["ip=127.0.0.1\nloc=US", "ip=1.1.1.1", "loc=US",
+            "ip=1.1.1.1\nloc=XX", "ip=1.1.1.1\nloc=ZZ", "ip=1.1.1.1\nloc=unknown",
+            "ip=1.1.1.1\nloc=US\nloc=CN", "ip=1.1.1.1\nip=8.8.8.8\nloc=US"] {
+            assert!(trace_exit(body).is_err(), "{body}");
+        }
+    }
 
     #[test]
     fn application_dns_requires_a_public_answer() {

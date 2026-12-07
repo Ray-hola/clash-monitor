@@ -1,0 +1,26 @@
+{
+  "baseline_ref": "2051070",
+  "python": "3.9.6",
+  "platform": "Darwin",
+  "machine": "arm64",
+  "samples": 7,
+  "shared_proxy_graph_37_nodes": {
+    "baseline_ms": 386.09704200000004,
+    "optimized_ms": 0.04223058299999983,
+    "speedup": 9142.593224441198
+  },
+  "simple_proxy_graph": {
+    "baseline_ms": 0.0022289170000000524,
+    "optimized_ms": 0.0023210000000002395,
+    "speedup": 0.9603261525203888
+  },
+  "unchanged_listener_metadata": {
+    "baseline_ms": 81.67750000000007,
+    "optimized_ms": 0.017952999999999886,
+    "speedup": 4549.518186375569
+  },
+  "loopback_relay_16_mib": {
+    "baseline_mib_per_second": 494.4815090957575,
+    "optimized_mib_per_second": 496.55385418274284
+  }
+}
