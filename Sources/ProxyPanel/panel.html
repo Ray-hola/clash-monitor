@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>代理 · Clash Chromium</title>
+  <link rel="stylesheet" href="panel.css">
+  <script src="panel.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>代理</h1>
+      <nav aria-label="代理功能">
+        <button id="show-groups" type="button" aria-pressed="true">代理组</button>
+        <button id="show-protection" type="button" aria-pressed="false">保护与日志</button>
+      </nav>
+    </header>
+    <section id="proxy-groups" aria-label="代理组">
+      <div class="section-bar">
+        <p>切换节点会更新本机 Clash 代理组。</p>
+        <button id="refresh" type="button">刷新</button>
+      </div>
+      <input id="search" type="search" placeholder="搜索代理组或节点" aria-label="搜索代理组或节点">
+      <p id="status" class="status" role="status" aria-live="polite">正在读取 Clash 代理组…</p>
+      <div id="groups"></div>
+    </section>
+    <section id="protection" aria-label="保护与日志" hidden>
+      <div class="section-bar">
+        <p>断网会作用于共用网关的受保护应用。</p>
+        <button id="refresh-protection" type="button">刷新</button>
+      </div>
+      <div class="protection-card">
+        <strong id="state">正在读取保护状态…</strong>
+        <p id="protection-status" class="status" role="status" aria-live="polite"></p>
+        <dl>
+          <div><dt id="scope-label">网络隔离</dt><dd id="tun">–</dd></div>
+          <div><dt>保护必检</dt><dd id="vpn">–</dd></div>
+        </dl>
+        <div class="actions">
+          <button id="block" type="button" disabled>立即断网</button>
+          <button id="resume" type="button" disabled>重新检测</button>
+        </div>
+      </div>
+      <h2>网关日志</h2>
+      <pre id="log" aria-label="最近的网关日志" tabindex="0">正在读取…</pre>
+    </section>
+  </main>
+</body>
+</html>

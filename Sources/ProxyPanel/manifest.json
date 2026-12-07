@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "代理 · Clash Chromium",
+  "version": "0.2.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA9zf6YnO4N05lwIX6ScMUy6UhJ0UOhldEKF5m0bypXEhryowgvMNGQZeu8jdQLf5WyWih3sBonqdIugY7XHgatlDHWjaF8LElnSQBFjKW7WxlHSyPEVQPI7UBRKWjdjli0ruFyrhJli2LYuhrRALHv5VqTcCrsfXKYzjKqKW/sA4EuBJy9yv6UTQ0qkyqawt+EhkmUe2iFyinG4CndbkG2vthqAOqv1FRUTYVfWquaE8DIO1wJH0omittZRD27zNsM97Ca9SeNJaITy3GOebRlusJv4B0FwU3cVe+I6FAkkuIaofRroRqoYI4k0dobjctHEFantxZunxsOJbF4b5GzwIDAQAB",
+  "permissions": ["nativeMessaging"],
+  "background": { "service_worker": "toolbar.js" },
+  "action": { "default_title": "代理", "default_icon": { "32": "icon.png" } },
+  "icons": { "32": "icon.png" }
+}

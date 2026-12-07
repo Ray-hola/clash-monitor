@@ -1,0 +1,500 @@
+use crate::net::{self, Result};
+use serde_json::{json, Value};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{net::lookup_host, task::JoinSet, time::timeout};
+
+const PROXY_KEYS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+pub fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+pub fn failure(reason: &str) -> Value {
+    json!({"ok":false,"checks":[],"exit":{},"reason":reason,"checked_at":now(),"backend":"rust"})
+}
+pub fn proxy_ok(value: &Value, port: u16) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let expected = format!("http://127.0.0.1:{port}");
+    PROXY_KEYS
+        .iter()
+        .all(|key| value[key].as_str() == Some(expected.as_str()))
+        && ["NO_PROXY", "no_proxy"].iter().all(|key| value[key] == "")
+        && object.keys().all(|key| {
+            !key.to_lowercase().ends_with("_proxy")
+                || PROXY_KEYS.contains(&key.as_str())
+                || matches!(key.as_str(), "NO_PROXY" | "no_proxy")
+        })
+}
+fn global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 192 && b == 0))
+}
+pub fn global(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => global_v4(ip),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return global_v4(v4);
+            }
+            let bytes = ip.octets();
+            bytes[0] & 0xe0 == 0x20 && bytes[..4] != [0x20, 0x01, 0x0d, 0xb8]
+        }
+    }
+}
+pub fn exit_result(data: &Value, source: &str) -> Result<Value> {
+    if !data.is_object()
+        || data
+            .get("error")
+            .is_some_and(|e| !e.is_null() && e != false)
+    {
+        return Err("出口查询无效".into());
+    }
+    let ip: IpAddr = data["ip"]
+        .as_str()
+        .ok_or("缺少出口 IP")?
+        .parse()
+        .map_err(|_| "出口 IP 无效")?;
+    if !global(ip) {
+        return Err("出口不是公网地址".into());
+    }
+    let country = data["country"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("出口国家未知")?;
+    let lower = country.to_lowercase();
+    if matches!(lower.as_str(), "unknown" | "n/a" | "none" | "null" | "--") {
+        return Err("出口国家未知".into());
+    }
+    let domestic = matches!(lower.as_str(), "cn" | "chn")
+        || lower.contains("china")
+        || lower.contains("中国")
+        || data["country_code"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("CN"));
+    Ok(
+        json!({"ok":!domestic,"ip":ip.to_string(),"country":country,"city":data["city"].as_str().unwrap_or(""),"source":source,"mullvad_exit":data["mullvad_exit_ip"]==true}),
+    )
+}
+async fn exit_ip(port: u16) -> Result<Value> {
+    let client = net::client(port)?;
+    for (source, url) in [
+        ("Mullvad", "https://am.i.mullvad.net/json"),
+        ("IPinfo", "https://ipinfo.io/json"),
+    ] {
+        if let Ok((status, body)) = net::text(&client, url, net::BODY_LIMIT).await {
+            if (200..300).contains(&status) {
+                if let Ok(data) = serde_json::from_str::<Value>(&body) {
+                    if let Ok(result) = exit_result(&data, source) {
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+    }
+    Err("出口与国家查询失败，不能将未知视为通过".into())
+}
+async fn resolve_api() -> Result<Vec<Ipv4Addr>> {
+    let values = timeout(
+        Duration::from_secs(4),
+        lookup_host(("api.anthropic.com", 443)),
+    )
+    .await
+    .map_err(|_| "API DNS 超时")?
+    .map_err(|_| "API DNS 查询失败")?;
+    let mut addresses = Vec::new();
+    for value in values {
+        if let IpAddr::V4(ip) = value.ip() {
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+            {
+                return Err("API DNS 返回无效地址".into());
+            }
+            if !addresses.contains(&ip) {
+                addresses.push(ip);
+            }
+        }
+    }
+    if addresses.is_empty() || addresses.len() > 8 {
+        return Err("API DNS 地址为空或数量异常".into());
+    }
+    Ok(addresses)
+}
+fn item(key: &str, title: &str, ok: bool, detail: String) -> Value {
+    json!({"key":key,"title":title,"ok":ok,"detail":detail})
+}
+pub fn routes_ok(default: &str, low: &str, high: &str, device: &str) -> bool {
+    !default.is_empty() && low == device && high == device
+}
+async fn check_inner(port: u16, expected: Option<&str>, env: &Value) -> Value {
+    let start = Instant::now();
+    let device = match net::inspect_tun().await {
+        Ok(s) => s,
+        Err(reason) => return failure(&reason),
+    };
+    if expected.is_some_and(|s| s != device) {
+        return failure("TUN 设备发生变化，拒绝沿用旧检测");
+    }
+    if let Err(reason) = net::inspect_entry().await {
+        return failure(&reason);
+    }
+    let mut checks = Vec::new();
+    let (default, low, high) = tokio::join!(
+        net::route("default"),
+        net::route("1.1.1.1"),
+        net::route("208.67.222.222")
+    );
+    let route_item = match (default, low, high) {
+        (Ok(default), Ok(low), Ok(high)) => item(
+            "tun",
+            "TUN 与全局路由",
+            routes_ok(&default, &low, &high, &device),
+            format!("默认 {default}；公网路由抽查 {low} / {high}；期望 {device}"),
+        ),
+        _ => item(
+            "tun",
+            "TUN 与全局路由",
+            false,
+            "系统路由检查超时或无有效结果".into(),
+        ),
+    };
+    checks.push(route_item);
+    let addresses = resolve_api().await;
+    let mut api_ok = false;
+    let mut api_detail = "没有可校验的 API 地址".to_owned();
+    match addresses {
+        Ok(addresses) => {
+            checks.push(item(
+                "dns",
+                "Anthropic DNS",
+                true,
+                addresses
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+            let mut tasks = JoinSet::new();
+            for ip in addresses {
+                tasks.spawn(async move { net::route(&ip.to_string()).await });
+            }
+            let mut interfaces = Vec::new();
+            let mut error = false;
+            while let Some(result) = tasks.join_next().await {
+                match result {
+                    Ok(Ok(value)) => interfaces.push(value),
+                    _ => error = true,
+                }
+            }
+            api_ok = !error && !interfaces.is_empty() && interfaces.iter().all(|s| s == &device);
+            api_detail = format!("解析地址路由：{}；期望 {device}", interfaces.join(", "));
+        }
+        Err(_) => checks.push(item(
+            "dns",
+            "Anthropic DNS",
+            false,
+            "API DNS 查询失败或结果无效".into(),
+        )),
+    }
+    checks.push(item("api_route", "Anthropic API 路由", api_ok, api_detail));
+    let exit = match exit_ip(net::UPSTREAM).await {
+        Ok(data) => {
+            checks.push(item(
+                "exit",
+                "境外公网出口",
+                data["ok"] == true,
+                format!(
+                    "{} · {} · {}",
+                    data["ip"].as_str().unwrap_or(""),
+                    data["country"].as_str().unwrap_or(""),
+                    data["city"].as_str().unwrap_or("")
+                ),
+            ));
+            data
+        }
+        Err(_) => {
+            checks.push(item(
+                "exit",
+                "境外公网出口",
+                false,
+                "无法确认公网出口与国家".into(),
+            ));
+            json!({})
+        }
+    };
+    let valid = proxy_ok(env, port);
+    checks.push(item(
+        "proxy",
+        "应用代理配置",
+        valid,
+        if valid {
+            "应用仅使用本地网关，NO_PROXY 为空"
+        } else {
+            "网关代理配置存在未知项、其他出口或绕过项"
+        }
+        .into(),
+    ));
+    // Recheck routing after network requests; success from an old TUN is unusable.
+    if net::inspect_tun().await.as_deref() != Ok(device.as_str())
+        || net::inspect_entry().await.is_err()
+    {
+        if let Some(tun) = checks.iter_mut().find(|s| s["key"] == "tun") {
+            tun["ok"] = json!(false);
+            tun["detail"] = json!("检测期间 TUN 或专用入口发生变化");
+        }
+    }
+    report(checks, exit, &device, start)
+}
+
+fn report(checks: Vec<Value>, exit: Value, device: &str, start: Instant) -> Value {
+    let ok = checks.len() == 5 && checks.iter().all(|s| s["ok"] == true);
+    let failed = checks
+        .iter()
+        .filter(|s| s["ok"] != true)
+        .filter_map(|s| s["title"].as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    let title = if device == net::APP_SCOPE {
+        "应用保护必检"
+    } else {
+        "VPN 必检"
+    };
+    json!({"ok":ok,"checks":checks,"exit":exit,"duration_ms":start.elapsed().as_millis(),"checked_at":now(),"reason":if ok {format!("{title} 5/5 通过")} else {format!("{title}未通过：{failed}")},"backend":"rust","device":device})
+}
+
+async fn scoped_dns(client: &reqwest::Client) -> bool {
+    let mut queries = JoinSet::new();
+    for url in [
+        "https://dns.google/resolve?name=api.anthropic.com&type=A",
+        "https://cloudflare-dns.com/dns-query?name=api.anthropic.com&type=A",
+    ] {
+        let request = client.get(url).header("accept", "application/dns-json");
+        queries.spawn(async move {
+            let Ok((200, body)) = net::text_response(request, 16384).await else {
+                return false;
+            };
+            public_dns_answer(&body)
+        });
+    }
+    while let Some(result) = queries.join_next().await {
+        if matches!(result, Ok(true)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn public_dns_answer(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value["Status"] == 0
+        && value["Answer"].as_array().is_some_and(|answers| {
+            answers.iter().any(|answer| {
+                answer["type"] == 1
+                    && answer["data"]
+                        .as_str()
+                        .and_then(|addr| addr.parse::<Ipv4Addr>().ok())
+                        .is_some_and(global_v4)
+            })
+        })
+}
+
+async fn scoped_check(port: u16, env: &Value) -> Value {
+    let start = Instant::now();
+    if !net::gateway_port_allowed(port) || !proxy_ok(env, port) {
+        return failure("应用代理配置或网关端口校验失败");
+    }
+    if net::inspect_protection().await.as_deref() != Ok(net::APP_SCOPE) {
+        return failure("无法确认应用防火墙与 GLOBAL 代理");
+    }
+    if let Err(reason) = net::inspect_entry().await {
+        return failure(&reason);
+    }
+    let client = match net::client(net::MANAGED_UPSTREAM) {
+        Ok(client) => client,
+        Err(reason) => return failure(&reason),
+    };
+    let (dns, api, exit) = tokio::join!(
+        scoped_dns(&client),
+        net::text(&client, "https://api.anthropic.com/", 16384),
+        exit_ip(net::MANAGED_UPSTREAM)
+    );
+    let api = api.is_ok_and(|(status, _)| (200..500).contains(&status));
+    let exit = exit.unwrap_or_else(|_| json!({}));
+    let scope = net::inspect_protection().await.as_deref() == Ok(net::APP_SCOPE)
+        && net::inspect_entry().await.is_ok();
+    let checks = vec![
+        item(
+            "scope",
+            "应用防火墙与 GLOBAL",
+            scope,
+            if scope {
+                "专用入口与应用范围已确认"
+            } else {
+                "检测期间入口或防火墙状态发生变化"
+            }
+            .into(),
+        ),
+        item(
+            "dns",
+            "代理内 DNS",
+            dns,
+            if dns {
+                "通过代理执行加密 DNS 验证"
+            } else {
+                "代理内的 DNS 查询未通过"
+            }
+            .into(),
+        ),
+        item(
+            "api_route",
+            "Anthropic HTTPS",
+            api,
+            if api {
+                "已通过专用代理验证目标 TLS"
+            } else {
+                "目标 TLS 或 HTTPS 请求失败"
+            }
+            .into(),
+        ),
+        item(
+            "exit",
+            "境外公网出口",
+            exit["ok"] == true,
+            if exit["ok"] == true {
+                "出口检查通过"
+            } else {
+                "无法确认符合要求的公网出口"
+            }
+            .into(),
+        ),
+        item(
+            "proxy",
+            "应用代理配置",
+            true,
+            "应用绑定本地网关，NO_PROXY 为空".into(),
+        ),
+    ];
+    report(checks, exit, net::APP_SCOPE, start)
+}
+pub async fn check(port: u16, expected: Option<&str>, env: &Value) -> Value {
+    if expected == Some(net::APP_SCOPE) {
+        return match timeout(Duration::from_secs(20), scoped_check(port, env)).await {
+            Ok(report) => report,
+            Err(_) => failure("应用保护检查超时，保持阻断"),
+        };
+    }
+    match timeout(Duration::from_secs(20), check_inner(port, expected, env)).await {
+        Ok(report) => report,
+        Err(_) => failure("VPN 必检超时，保持阻断"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_dns_requires_a_public_answer() {
+        assert!(public_dns_answer(
+            r#"{"Status":0,"Answer":[{"type":1,"data":"1.1.1.1"}]}"#
+        ));
+        assert!(!public_dns_answer(
+            r#"{"Status":0,"Answer":[{"type":1,"data":"192.168.1.1"}]}"#
+        ));
+        assert!(!public_dns_answer(r#"{"Status":3,"Answer":[]}"#));
+    }
+    fn env(port: u16) -> Value {
+        let mut map = serde_json::Map::new();
+        for key in PROXY_KEYS {
+            map.insert(key.into(), json!(format!("http://127.0.0.1:{port}")));
+        }
+        map.insert("NO_PROXY".into(), json!(""));
+        map.insert("no_proxy".into(), json!(""));
+        Value::Object(map)
+    }
+    #[test]
+    fn proxy_is_exact_and_never_inherits_bypass() {
+        let mut e = env(55065);
+        assert!(proxy_ok(&e, 55065));
+        e["NO_PROXY"] = json!("*");
+        assert!(!proxy_ok(&e, 55065));
+        e = env(55065);
+        e["Https_PrOxY"] = json!("http://elsewhere:80");
+        assert!(!proxy_ok(&e, 55065));
+        assert!(!proxy_ok(&json!({}), 55065));
+    }
+    #[test]
+    fn country_unknown_is_failure_and_non_mullvad_is_allowed() {
+        assert_eq!(
+            exit_result(
+                &json!({"ip":"8.8.8.8","country":"US","mullvad_exit_ip":false}),
+                "test"
+            )
+            .unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            exit_result(&json!({"ip":"8.8.8.8","country":"China"}), "test").unwrap()["ok"],
+            false
+        );
+        for data in [
+            json!({}),
+            json!({"ip":"127.0.0.1","country":"US"}),
+            json!({"ip":"8.8.8.8","country":"unknown"}),
+        ] {
+            assert!(exit_result(&data, "test").is_err());
+        }
+    }
+    #[test]
+    fn no_private_or_reserved_exit() {
+        for ip in [
+            "127.0.0.1",
+            "198.18.0.43",
+            "100.64.0.1",
+            "192.168.1.1",
+            "::1",
+            "2001:db8::1",
+            "fc00::1",
+        ] {
+            assert!(!global(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "198.29.102.179", "2606:4700:4700::1111"] {
+            assert!(global(ip.parse().unwrap()));
+        }
+    }
+    #[test]
+    fn split_clash_default_is_valid_but_other_api_routes_are_not() {
+        assert!(routes_ok("en0", "utun4", "utun4", "utun4"));
+        assert!(!routes_ok("en0", "utun4", "en0", "utun4"));
+        assert!(!routes_ok("", "utun4", "utun4", "utun4"));
+    }
+}

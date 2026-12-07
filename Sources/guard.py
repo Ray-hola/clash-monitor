@@ -1,0 +1,981 @@
+#!/usr/bin/python3
+"""Local-only fail-closed gateway. Never opens a destination socket itself."""
+import asyncio
+import contextlib
+import ctypes
+import fcntl
+import http.client
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+import pathlib
+import re
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import NamedTuple
+import vpn_check
+import managed_mihomo
+
+HOME = pathlib.Path.home()
+SUPPORT = HOME / 'Library/Application Support/ClashForClaude'
+CLASH_CONFIG = HOME / 'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml'
+UPSTREAM_PORT = 7893
+APP_SCOPE = 'app-only'
+PANEL_SOCKET_NAME = 'proxy-panel.sock'
+CHROME = pathlib.Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+PROFILE = HOME / 'Library/Application Support/ClashChrome/Profile'
+APP_LABELS = {'claude': 'Claude', 'chrome': 'Clash Chrome', 'chromium': 'Clash Chromium'}
+PROBE_URL = 'https://claude.ai/robots.txt'
+TUN_LEASE = 2.0
+PROXY_LEASE = 9.0
+PROXY_EXPIRED = '代理健康检测已过期 · 网关已阻断'
+RECOVERY_WAIT = 120.0
+MAX_PENDING = 128
+logger = logging.getLogger('cfc.gateway')
+
+
+def chromium_paths(home):
+    return (home / 'Applications/Clash Chromium.app/Contents/Helpers/Chromium.app/Contents/MacOS/Chromium',
+            home / 'Library/Application Support/ClashChromium/Profile')
+
+
+class ProxyFailure(NamedTuple):
+    reason: str
+    detail: str
+    tls_timeout: bool = False
+
+
+def error_kind(error):
+    errno = getattr(error, 'errno', None)
+    return type(error).__name__ if errno is None else f'{type(error).__name__} errno={errno}'
+
+
+class UnixController(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__('localhost', timeout=0.35)
+        self.path = str(path)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def clash_controller_path():
+    if managed_mihomo.selected():
+        return managed_mihomo.runtime() / 'control.sock'
+    candidates = [pathlib.Path('/var/run/clash-verge-service/users') / str(os.getuid()) / 'verge-mihomo.sock',
+                  pathlib.Path(tempfile.gettempdir()) / 'verge-mihomo.sock']
+    path = next((p for p in candidates if p.exists()), None)
+    if path is None:
+        raise ValueError('无法连接 Clash 控制器')
+    return path
+
+
+def tun_configuration(config):
+    tun = config.get('tun', {})
+    if not isinstance(tun, dict) or tun.get('enable') is not True:
+        raise ValueError('Clash 未启用 TUN')
+    device = tun.get('device', '')
+    if not isinstance(device, str) or not re.fullmatch(r'utun[0-9]+', device):
+        raise ValueError('无法确认 Clash TUN 设备')
+    if tun.get('auto-route') is not True:
+        raise ValueError('TUN 自动路由未启用')
+    return device, tun
+
+
+def validate_tun_device(device, tun, interface, route):
+    flags = re.search(r'^' + re.escape(device) + r': flags=[^<]*<([^>]+)>', interface)
+    if not flags or not {'UP', 'RUNNING'} <= set(flags.group(1).split(',')):
+        raise ValueError('TUN 设备未就绪')
+    addresses = tun.get('inet4-address', []) + tun.get('inet6-address', [])
+    if not addresses or not any(re.search(r'\binet6?\s+' + re.escape(a.split('/')[0]) + r'(?:\s|%)', interface)
+                                for a in addresses if isinstance(a, str)):
+        raise ValueError('TUN 设备地址不匹配')
+    if not re.search(r'^\s*interface:\s*' + re.escape(device) + r'\s*$', route, re.MULTILINE):
+        raise ValueError('TUN 路由未生效')
+
+
+def inspect_tun():
+    # Query the running Verge engine, never the private proxy (which has no TUN).
+    connection = UnixController(clash_controller_path())
+    try:
+        connection.request('GET', '/configs')
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError('无法读取 Clash TUN 运行状态')
+        payload = response.read(65537)
+        if len(payload) > 65536:
+            raise ValueError('Clash TUN 状态响应异常')
+        configuration = json.loads(payload)
+        if managed_mihomo.selected():
+            if ((managed_mihomo.runtime() / 'filter-error').exists() or not managed_mihomo.generation()
+                    or configuration.get('mode') != 'global' or configuration.get('tun', {}).get('enable') is not False):
+                raise ValueError('应用防火墙或内置 GLOBAL 代理未通过确认')
+            return APP_SCOPE
+        device, tun = tun_configuration(configuration)
+    finally:
+        connection.close()
+    interface = subprocess.run(['/sbin/ifconfig', device], capture_output=True, text=True, timeout=0.3)
+    route = subprocess.run(['/sbin/route', '-n', 'get', '1.1.1.1'], capture_output=True, text=True, timeout=0.3)
+    if interface.returncode:
+        raise ValueError(f'无法读取 TUN 设备状态（ifconfig exit={interface.returncode}）')
+    if route.returncode:
+        raise ValueError(f'无法读取 TUN 实际路由（route exit={route.returncode}）')
+    validate_tun_device(device, tun, interface.stdout, route.stdout)
+    return device
+
+
+async def tun_probe():
+    try:
+        device = await asyncio.wait_for(asyncio.to_thread(inspect_tun), 1.1)
+        reason = '应用级防火墙与 GLOBAL 代理已启用' if device == APP_SCOPE else 'TUN 已启用 · ' + device
+        return True, device, reason
+    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException,
+            subprocess.TimeoutExpired, asyncio.TimeoutError) as e:
+        reason = str(e) if isinstance(e, ValueError) else f'无法确认 Clash TUN 状态（{error_kind(e)}）'
+        return False, '', reason + ' · 受保护应用已断网'
+
+
+def emit(kind, **values):
+    print(json.dumps(dict(event=kind, **values), ensure_ascii=False), flush=True)
+
+
+def validate_entry(listeners, proxies, port=UPSTREAM_PORT):
+    matches = [p for p in listeners if p.get('port') == port]
+    if len(matches) != 1:
+        raise ValueError(f'未找到唯一的代理专用入口 {port}')
+    entry = matches[0]
+    if entry.get('type') != 'mixed' or entry.get('listen') != '127.0.0.1' or not entry.get('proxy'):
+        raise ValueError('专用入口未固定到本地代理组')
+    allowed = {'vless', 'vmess', 'shadowsocks', 'shadowsocksr', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard', 'ssh', 'socks5', 'http'}
+    groups = {'selector', 'fallback', 'urltest', 'loadbalance'}
+    def visit(name, trail):
+        if name in trail or name.upper() in {'DIRECT', 'GLOBAL', 'PASS', 'COMPATIBLE', 'REJECT', 'REJECT-DROP'}:
+            raise ValueError('专用入口含直连或循环路径')
+        node = proxies.get(name)
+        if not isinstance(node, dict):
+            raise ValueError('无法确认专用入口代理路径')
+        kind = str(node.get('type', '')).lower()
+        if kind in groups:
+            members = node.get('all')
+            if not isinstance(members, list) or not members or node.get('now') not in members:
+                raise ValueError('代理组状态不完整')
+            for member in members:
+                visit(member, trail | {name})
+        elif kind not in allowed:
+            raise ValueError('专用入口包含未知或非代理节点类型')
+    visit(entry['proxy'], set())
+
+
+def entry_listeners():
+    if managed_mihomo.selected():
+        return json.loads((managed_mihomo.runtime() / 'listeners.json').read_text(encoding='utf-8'))
+    # Only listener metadata is returned from Ruby, never node credentials.
+    ruby = ('require "yaml"; require "json"; '
+            'c=YAML.load_file(ARGV[0]); STDOUT.write(JSON.generate(c["listeners"] || []))')
+    p = subprocess.run(['/usr/bin/ruby', '-e', ruby, str(CLASH_CONFIG)],
+                       capture_output=True, text=True, timeout=1)
+    if p.returncode:
+        raise ValueError('无法读取 Clash 专用入口')
+    return json.loads(p.stdout)
+
+
+def clash_proxies():
+    connection = UnixController(clash_controller_path())
+    try:
+        connection.request('GET', '/proxies')
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError('无法确认运行中的代理路径')
+        payload = response.read(1048577)
+        if len(payload) > 1048576:
+            raise ValueError('代理路径响应过大')
+        return json.loads(payload)['proxies']
+    finally:
+        connection.close()
+
+
+def inspect_entry():
+    port = managed_mihomo.PORT if managed_mihomo.selected() else UPSTREAM_PORT
+    validate_entry(entry_listeners(), clash_proxies(), port)
+    return True
+
+
+async def entry_probe():
+    try:
+        await asyncio.wait_for(asyncio.to_thread(inspect_entry), 2)
+        return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException,
+            subprocess.TimeoutExpired, asyncio.TimeoutError) as e:
+        detail = str(e) if isinstance(e, ValueError) else error_kind(e)
+        return ProxyFailure('Clash 专用代理路径校验失败', detail)
+
+
+class Gate:
+    def __init__(self, upstream_port, require_tun=False, require_vpn=False):
+        self.upstream_port = upstream_port
+        self.server = None
+        self.ready = False
+        self.manual = False
+        self.last_success = 0.0
+        self.generation = 0
+        self.connections = set()
+        self.pending = set()
+        self.available = None
+        self.closed = False
+        self.upload = 0
+        self.download = 0
+        self.last_reason = '启动时默认阻断'
+        self.require_tun = require_tun
+        self.tun_ok = False
+        self.tun_checked = 0.0
+        self.tun_device = ''
+        self.tun_reason = '等待确认 Clash TUN 状态'
+        self.require_vpn = require_vpn
+        self.vpn_ok = False
+        self.vpn_checked = 0.0
+        self.vpn_reason = '等待 VPN 必检'
+        self.backend_current = None
+
+    def tun_current(self):
+        return not self.require_tun or (self.tun_ok and time.monotonic() - self.tun_checked < TUN_LEASE)
+
+    def vpn_current(self):
+        return not self.require_vpn or (self.vpn_ok and time.monotonic() - self.vpn_checked < vpn_check.LEASE)
+
+    def update_vpn(self, report):
+        self.vpn_ok = report.get('ok') is True
+        self.vpn_checked = time.monotonic()
+        self.vpn_reason = report.get('reason', 'VPN 检测无有效结果')
+        if not self.vpn_ok:
+            checks = report.get('checks')
+            failed = [f"{item.get('title', '')}：{item.get('detail', '')}"
+                      for item in checks if isinstance(item, dict) and item.get('ok') is False
+                      and item.get('key') != 'exit'] if isinstance(checks, list) else []
+            self.block(self.vpn_reason, '；'.join(failed))
+
+    def update_tun(self, ok, device, reason):
+        if self.require_tun and self.ready and not self.tun_current():
+            self.block('TUN 状态检测超时 · 受保护应用已断网')
+        self.tun_ok = ok
+        self.tun_device = device
+        self.tun_reason = reason
+        self.tun_checked = time.monotonic()
+        if not ok:
+            self.block(reason)
+
+    async def start(self, port=0):
+        self.available = asyncio.Event()
+        self.closed = False
+        self.server = await asyncio.start_server(self.accept, '127.0.0.1', port, limit=65536)
+        return self.server.sockets[0].getsockname()[1]
+
+    def proxy_current(self):
+        return time.monotonic() - self.last_success < PROXY_LEASE
+
+    def permitted(self):
+        return (self.ready and not self.manual and self.proxy_current()
+                and self.tun_current() and self.vpn_current()
+                and (self.backend_current is None or self.backend_current()))
+
+    def block(self, reason, detail=''):
+        changed = self.ready or reason != self.last_reason
+        self.ready = False
+        self.generation += 1
+        self.last_reason = reason
+        if self.available:
+            self.available.clear()
+        for writer in tuple(self.connections):
+            writer.close()
+        if changed:
+            logger.info('网关阻断 · %s%s', reason, f' · {detail}' if detail else '')
+
+    def healthy(self):
+        was_ready = self.ready
+        self.last_success = time.monotonic()
+        if not self.manual and self.tun_current() and self.vpn_current():
+            self.ready = True
+            self.last_reason = ('应用防火墙、代理与出口检查均通过 · 应用可联网' if self.tun_device == APP_SCOPE else
+                                'TUN、代理与 VPN 必检均通过 · 应用可联网' if self.require_vpn else
+                                ('TUN 与代理均正常 · 应用可联网' if self.require_tun else '代理正常 · 应用可联网'))
+            if self.available:
+                self.available.set()
+            if not was_ready:
+                logger.info('网关自动恢复 · %s', self.last_reason)
+
+    async def wait_until_permitted(self, reader, writer):
+        # Keep the local proxy endpoint usable while offline. No upstream socket
+        # exists here, and unread requests remain in StreamReader's bounded
+        # buffer. A healthy gateway can resume these requests on the same TCP
+        # connection instead of depending on an application's proxy retry logic.
+        deadline = time.monotonic() + RECOVERY_WAIT
+        while not self.closed and not writer.is_closing() and reader.exception() is None:
+            if self.permitted():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self.available.clear()
+            try:
+                await asyncio.wait_for(self.available.wait(), min(1.0, remaining))
+            except asyncio.TimeoutError:
+                pass
+        return False
+
+    async def accept(self, reader, writer):
+        upstream = None
+        try:
+            if self.closed or len(self.pending) >= MAX_PENDING:
+                return
+            self.pending.add(writer)
+            if not await self.wait_until_permitted(reader, writer):
+                return
+            self.pending.discard(writer)
+            self.connections.add(writer)
+            generation = self.generation
+            # Fixed loopback upstream only. There is deliberately no target parsing or DNS.
+            try:
+                remote, upstream = await asyncio.wait_for(
+                    asyncio.open_connection('127.0.0.1', self.upstream_port), 2)
+            except (OSError, asyncio.TimeoutError) as e:
+                self.block('代理连接失败 · 已断开受保护应用', error_kind(e))
+                return
+            self.connections.add(upstream)
+            if generation != self.generation or not self.permitted():
+                return
+
+            async def pump(src, dst, direction):
+                while True:
+                    data = await src.read(65536)
+                    if not data:
+                        if dst.can_write_eof():
+                            dst.write_eof()
+                            await dst.drain()
+                        return
+                    if generation != self.generation or not self.permitted():
+                        return
+                    if direction == 'upload':
+                        self.upload += len(data)
+                    else:
+                        self.download += len(data)
+                    dst.write(data)
+                    await dst.drain()
+
+            tasks = [asyncio.create_task(pump(reader, upstream, 'upload')),
+                     asyncio.create_task(pump(remote, writer, 'download'))]
+            try:
+                # EOF in one direction may precede a response in the other (HTTP half-close).
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except (OSError, asyncio.TimeoutError):
+            # Browser cancellations/resets are normal. The health monitor decides
+            # upstream liveness; a cancelled tab must not disconnect every tab.
+            pass
+        finally:
+            self.pending.discard(writer)
+            for w in (writer, upstream):
+                if w:
+                    self.connections.discard(w)
+                    w.close()
+                    with contextlib.suppress(OSError):
+                        await w.wait_closed()
+
+    async def close(self):
+        self.closed = True
+        self.block('网关已关闭')
+        for writer in tuple(self.pending):
+            writer.close()
+        if self.available:
+            self.available.set()
+        if self.server:
+            self.server.close()
+            await self.server.wait_closed()
+
+
+async def curl_probe(port, retry=False):
+    env = dict(os.environ)
+    for key in list(env):
+        if key.lower().endswith('_proxy'):
+            env.pop(key)
+    try:
+        scoped = port == managed_mihomo.PORT
+        longer = scoped and retry
+        maximum = 8 if longer else 4
+        connect = 6 if longer else (4 if retry else 2)
+        p = await asyncio.create_subprocess_exec(
+            '/usr/bin/curl', '--disable', '--silent', '--output', '/dev/null',
+            '--write-out', '%{http_connect} %{time_appconnect} %{http_code}',
+            '--proxy', 'http://127.0.0.1:%d' % port, '--noproxy', '',
+            '--connect-timeout', str(connect), '--max-time', str(maximum), PROBE_URL,
+            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError as e:
+        return ProxyFailure('无法启动 HTTPS 健康探测', error_kind(e))
+    try:
+        out, _ = await asyncio.wait_for(p.communicate(), maximum + 1)
+    except asyncio.TimeoutError:
+        return ProxyFailure('HTTPS 探测进程超时', f'curl 未在 {maximum + 1} 秒内结束')
+    finally:
+        if p.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+            await p.wait()
+    fields = out.split()
+    if len(fields) != 3 or not (fields[0].isdigit() and fields[2].isdigit()):
+        return ProxyFailure('HTTPS 探测结果无效', f'curl_exit={p.returncode}')
+    connect, tls, status = fields
+    if p.returncode == 0 and connect == b'200' and status == b'200':
+        return None
+    detail = f'curl_exit={p.returncode} connect_http={int(connect)} target_http={int(status)}'
+    if connect != b'200':
+        return ProxyFailure('HTTPS 探测代理 CONNECT 失败', detail)
+    if re.fullmatch(rb'0(?:\.0+)?', tls):
+        if p.returncode == 28:
+            return ProxyFailure('HTTPS 探测 TLS 握手超时', detail, tls_timeout=True)
+        return ProxyFailure('HTTPS 探测 TLS 握手失败', detail)
+    return ProxyFailure('HTTPS 探测目标请求失败', detail)
+
+
+def claude_binary():
+    for app in [pathlib.Path('/Applications/Claude.app'), HOME / 'Applications/Claude.app',
+                HOME / 'Downloads/Claude.app']:
+        binary = app / 'Contents/MacOS/Claude'
+        if binary.is_file():
+            return binary
+    raise ValueError('未找到 Claude.app，请安装到「应用程序」或保留在「下载」中')
+
+
+def running_targets():
+    output = subprocess.check_output(['/bin/ps', '-axo', 'pid=,comm='], text=True)
+    chromium, _ = chromium_paths(HOME)
+    result = {target: [] for target in APP_LABELS}
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid, command = parts
+        if '/Claude.app/Contents/' in command:
+            result['claude'].append(int(pid))
+        if command == str(chromium):
+            result['chromium'].append(int(pid))
+    # Chrome must use the existing dedicated profile; ordinary Chrome is unaffected.
+    # Arguments are read locally solely to match the profile and never logged.
+    output = subprocess.check_output(['/bin/ps', '-axo', 'pid=,args='], text=True)
+    for line in output.splitlines():
+        if '--user-data-dir=' + str(PROFILE) in line and 'Google Chrome' in line:
+            result['chrome'].append(int(line.strip().split(None, 1)[0]))
+    return result
+
+
+def protected_instances():
+    """Recover only main processes already running under our exact identity."""
+    uid = os.getuid()
+    gid = 60000 + uid
+    claude_paths = {str(app / 'Contents/MacOS/Claude') for app in (
+        pathlib.Path('/Applications/Claude.app'), HOME / 'Applications/Claude.app', HOME / 'Downloads/Claude.app')}
+    chromium, chromium_profile = chromium_paths(HOME)
+    targets = {path: 'claude' for path in claude_paths}
+    targets.update({str(CHROME): 'chrome', str(chromium): 'chromium'})
+    browser_profiles = {'chrome': PROFILE, 'chromium': chromium_profile}
+    rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,uid=,ruid=,gid=,rgid=,comm='], text=True)
+    found = {}
+    for line in rows.splitlines():
+        parts = line.strip().split(None, 5)
+        if len(parts) != 6:
+            continue
+        pid, effective_uid, real_uid, effective_gid, real_gid = map(int, parts[:5])
+        if (effective_uid, real_uid, effective_gid, real_gid) != (uid, uid, gid, gid):
+            continue
+        target = targets.get(parts[5])
+        if target is None:
+            continue
+        try:
+            args = subprocess.check_output(['/bin/ps', '-ww', '-p', str(pid), '-o', 'args='], text=True)
+        except subprocess.CalledProcessError:
+            continue  # It exited between the two read-only queries.
+        if target in browser_profiles and '--user-data-dir=' + str(browser_profiles[target]) + ' ' not in args:
+            continue
+        match = re.search(r'(?:^|\s)--proxy-server=http://127\.0\.0\.1:(\d+)(?=\s|$)', args)
+        if not match or not 1 <= int(match.group(1)) <= 65535:
+            continue
+        if target in found:
+            raise ValueError('检测到多个同类受保护主进程，无法安全确认已有实例')
+        found[target] = dict(pid=pid, port=int(match.group(1)))
+    return found
+
+
+def gateway_port(instances):
+    ports = {item['port'] for item in instances.values()}
+    if len(ports) > 1:
+        raise ValueError('已有受保护实例使用不同旧网关端口，保持断网；不会悄悄更换代理地址')
+    if ports:
+        return ports.pop()  # Migrate a pre-persistence instance without restarting it.
+    record = SUPPORT / 'gateway.json'
+    if not record.exists():
+        return 0
+    try:
+        saved = json.loads(record.read_text())
+        port = saved['port']
+        if saved.get('version') != 1 or type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError()
+        return port
+    except (ValueError, KeyError, TypeError):
+        raise ValueError('网关端口记录无效，保持断网；为保留现有连接地址，不自动改用随机端口')
+
+
+def saved_managed_session():
+    try:
+        return json.loads((SUPPORT / 'gateway.json').read_text()).get('managed') is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def save_gateway_port(port, managed=False):
+    with tempfile.NamedTemporaryFile(mode='w', dir=SUPPORT, prefix='.gateway-', delete=False) as f:
+        temporary = pathlib.Path(f.name)
+        try:
+            json.dump(dict(version=1, port=port, managed=managed), f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(temporary, SUPPORT / 'gateway.json')
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
+
+
+
+
+class Application:
+    def __init__(self):
+        self.gate = None
+        self.children = {}
+        self.quit = None
+        self.firewall_ok = False
+        self.latency = 0
+        self.good = 0
+        self.lock = None
+        self.log_handler = None
+        self.check_server = None
+        self.panel_server = None
+        self.panel_socket = None
+        self.blocked_port = 0
+        self.identity = 60000 + os.getuid()
+        self.vpn_result = vpn_check.failure('等待 VPN 必检')
+        self.managed_epoch = None
+        self.managed_session = False
+
+    async def setup(self):
+        SUPPORT.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(SUPPORT, 0o700)
+        self.lock = open(SUPPORT / 'guard.lock', 'w')
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError('统一网关已在运行，请使用已有窗口')
+        try:
+            self.log_handler = RotatingFileHandler(SUPPORT / 'gateway.log', maxBytes=512 * 1024,
+                                                   backupCount=2, encoding='utf-8')
+        except OSError as e:
+            emit('info', message='无法打开网关日志：' + error_kind(e))
+        else:
+            self.log_handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+            logger.addHandler(self.log_handler)
+            logger.setLevel(logging.INFO)
+        # One lightweight relay into the existing core; no config/node copies.
+        existing = protected_instances()
+        self.managed_session = bool(existing) and saved_managed_session()
+        if self.managed_session:
+            os.environ['CFC_REQUIRE_MANAGED'] = '1'
+        upstream = managed_mihomo.PORT if self.managed_session else UPSTREAM_PORT
+        self.gate = Gate(upstream, require_tun=True, require_vpn=True)
+        self.gate.backend_current = self.backend_current
+        try:
+            saved_port = gateway_port(existing)
+            if saved_port in (UPSTREAM_PORT, managed_mihomo.PORT):
+                raise ValueError('应用网关端口与代理内核端口冲突')
+            port = await self.gate.start(saved_port)
+        except OSError:
+            raise ValueError('原网关端口被占用，保持断网；不会改用新端口导致现有应用失联')
+        save_gateway_port(port, managed=self.managed_session)
+        self.children = {target: item['pid'] for target, item in existing.items()}
+        async def sink(reader, writer):
+            writer.close()
+        self.check_server = await asyncio.start_server(sink, '127.0.0.1', 0)
+        self.blocked_port = self.check_server.sockets[0].getsockname()[1]
+        await self.start_panel()
+        self.gate.block('已找回现有受保护实例，请启用系统保护恢复连接' if existing else '请先启用系统防火墙保护')
+        emit('info', message='本地网关已启动，仅转发到现有 Clash 127.0.0.1:7893')
+
+    async def start_panel(self):
+        path = SUPPORT / PANEL_SOCKET_NAME
+        try:
+            if path.exists() or path.is_symlink():
+                info = path.lstat()
+                if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                    raise ValueError('代理面板套接字路径已被占用')
+                path.unlink()
+            self.panel_server = await asyncio.start_unix_server(self.handle_panel, path=str(path), limit=4096)
+            self.panel_socket = path
+            path.chmod(0o600)
+        except (OSError, ValueError) as error:
+            logger.warning('无法初始化浏览器保护面板 · %s', error)
+            await self.close_panel()
+
+    async def close_panel(self):
+        if self.panel_server:
+            self.panel_server.close()
+            await self.panel_server.wait_closed()
+            self.panel_server = None
+        if self.panel_socket:
+            self.panel_socket.unlink(missing_ok=True)
+            self.panel_socket = None
+
+    def set_manual(self, blocked):
+        self.gate.manual = blocked
+        self.good = 0
+        self.gate.block('手动断网 · 受保护应用已阻断' if blocked else '正在重新检测，连续两次成功后恢复')
+
+    def panel_status(self):
+        gate = self.gate
+        logs = []
+        with contextlib.suppress(OSError):
+            with (SUPPORT / 'gateway.log').open('rb') as log:
+                end = log.seek(0, os.SEEK_END)
+                log.seek(max(0, end - 24000))
+                logs = log.read(24000).decode('utf-8', errors='replace').splitlines()[-40:]
+        return dict(ok=True, ready=gate.permitted(), manual=gate.manual, firewall=self.firewall_ok,
+                    reason=gate.last_reason, tun=gate.tun_current(), tun_reason=gate.tun_reason,
+                    vpn=gate.vpn_current(), vpn_reason=gate.vpn_reason, log=logs,
+                    managed=managed_mihomo.selected())
+
+    async def handle_panel(self, reader, writer):
+        try:
+            uid, gid = ctypes.c_uint(), ctypes.c_uint()
+            sock = writer.get_extra_info('socket')
+            if (ctypes.CDLL(None).getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0
+                    or (uid.value, gid.value) != (os.getuid(), self.identity)):
+                return
+            message = await asyncio.wait_for(reader.readline(), 2)
+            if message in (b'block\n', b'resume\n'):
+                self.set_manual(message == b'block\n')
+            elif message != b'status\n':
+                return
+            writer.write(json.dumps(self.panel_status(), ensure_ascii=False).encode() + b'\n')
+            await writer.drain()
+        except (OSError, ValueError, asyncio.TimeoutError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    def snapshot(self):
+        tun_current = self.gate.tun_current()
+        tun_reason = self.gate.tun_reason
+        if self.gate.tun_ok and not tun_current:
+            tun_reason = 'TUN 状态已过期 · 受保护应用已断网'
+        applications = {}
+        for target in APP_LABELS:
+            active = self.alive(target)
+            applications[target] = active
+            applications[target + '_pid'] = self.children[target] if active else 0
+        return dict(ready=self.gate.permitted(), manual=self.gate.manual,
+                    reason=self.gate.last_reason, firewall=self.firewall_ok,
+                    tun=tun_current, tun_device=self.gate.tun_device if tun_current else '', tun_reason=tun_reason,
+                    port=self.gate.server.sockets[0].getsockname()[1],
+                    upstream=self.gate.upstream_port, latency=self.latency,
+                    connections=len(self.gate.connections) // 2,
+                    pending=len(self.gate.pending),
+                    vpn=self.gate.vpn_current(), vpn_result=self.vpn_result,
+                    upload=self.gate.upload, download=self.gate.download,
+                    managed=managed_mihomo.owned_by(os.getpid()), **applications)
+
+    def alive(self, target):
+        pid = self.children.get(target)
+        if not pid:
+            return False
+        try:
+            row = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'gid=,rgid=,stat=,comm='], text=True).strip().split(None, 3)
+            if len(row) != 4 or int(row[0]) != self.identity or int(row[1]) != self.identity or 'Z' in row[2]:
+                return False
+            if target == 'claude':
+                return '/Claude.app/Contents/MacOS/Claude' in row[3]
+            binary = CHROME if target == 'chrome' else chromium_paths(HOME)[0]
+            return row[3] == str(binary)
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return False
+
+    async def privileged(self, action, target=None):
+        port = self.gate.server.sockets[0].getsockname()[1]
+        script = pathlib.Path(__file__).with_name('firewall.py')
+        args = ['/usr/bin/python3', '-I', str(script), action,
+                '--uid', str(os.getuid()), '--port', str(port), '--blocked-port', str(self.blocked_port)]
+        if target:
+            args += ['--target', target]
+        if action == 'prepare' and target == 'chromium':
+            args += ['--gateway-pid', str(os.getpid())]
+        command = ' '.join(shlex.quote(part) for part in args)
+        applescript = 'do shell script ' + json.dumps(command) + ' with administrator privileges'
+        emit('info', message='macOS 需要管理员授权，以安装仅作用于受保护进程的网络规则')
+        p = await asyncio.create_subprocess_exec('/usr/bin/osascript', '-e', applescript,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await p.communicate()
+        if p.returncode:
+            raise ValueError('未完成管理员授权或防火墙自检失败：' + (err or out).decode(errors='replace')[-600:])
+        try:
+            result = json.loads(out)
+        except ValueError:
+            raise ValueError('管理员助手没有返回有效结果，保护保持关闭')
+        if not result.get('ok'):
+            if result.get('vpn'):
+                self.vpn_result = result['vpn']
+                self.gate.update_vpn(self.vpn_result)
+                self.good = 0
+            raise ValueError(result.get('error', '系统防火墙自检失败'))
+        self.firewall_ok = True
+        return result
+
+    def probe_current(self, generation):
+        return (generation == self.gate.generation and self.gate.tun_current()
+                and self.gate.vpn_current() and self.backend_current())
+
+    def backend_current(self):
+        return (not managed_mihomo.selected() or
+                (self.managed_epoch is not None and managed_mihomo.generation() == self.managed_epoch))
+
+    async def probe_proxy(self, generation, retry=False):
+        started = time.monotonic()
+        failure = await entry_probe()
+        if failure is None and self.probe_current(generation):
+            cold = not self.gate.ready
+            failure = await curl_probe(self.gate.upstream_port, retry=retry or cold)
+        self.latency = int((time.monotonic() - started) * 1000)
+        return failure
+
+    async def monitor(self):
+        last_generation = self.gate.generation
+        while True:
+            if self.gate.generation != last_generation:
+                self.good = 0
+                last_generation = self.gate.generation
+            if not self.gate.tun_current() or not self.gate.vpn_current():
+                self.good = 0
+                await asyncio.sleep(0.5)
+                continue
+            generation = self.gate.generation
+            failure = await self.probe_proxy(generation)
+            if not self.probe_current(generation):
+                self.good = 0
+                continue
+            if failure and failure.tls_timeout:
+                recovering = not self.gate.permitted()
+                action = '保持阻断并自动重试' if recovering else '保持连接并重试'
+                logger.info('%s · %s elapsed_ms=%d · %s',
+                            failure.reason, failure.detail, self.latency, action)
+                failure = await self.probe_proxy(generation, retry=True)
+                if not self.probe_current(generation):
+                    self.good = 0
+                    continue
+                if failure and failure.tls_timeout and not recovering:
+                    logger.info('%s · %s elapsed_ms=%d · 重试超时，等待上次健康结果过期',
+                                failure.reason, failure.detail, self.latency)
+                    await asyncio.sleep(max(0, self.gate.last_success + PROXY_LEASE - time.monotonic()))
+                    if self.probe_current(generation):
+                        self.gate.block(PROXY_EXPIRED)
+                    self.good = 0
+                    await asyncio.sleep(2)
+                    continue
+                if failure is None:
+                    logger.info('HTTPS 探测重试成功 · elapsed_ms=%d', self.latency)
+            if failure:
+                self.good = 0
+                self.gate.block(failure.reason + ' · 网关已阻断',
+                                f'{failure.detail} elapsed_ms={self.latency}')
+            elif self.gate.ready and not self.gate.proxy_current():
+                self.good = 0
+                self.gate.block(PROXY_EXPIRED)
+            else:
+                self.good += 1
+                if self.firewall_ok and (self.good >= 2 or self.gate.permitted()):
+                    self.gate.healthy()
+                elif self.good >= 2 and not self.gate.manual:
+                    self.gate.last_reason = 'TUN 与代理已就绪 · 请先启用系统保护'
+            await asyncio.sleep(2)
+
+    async def monitor_vpn(self):
+        while True:
+            if not self.gate.tun_current():
+                self.gate.vpn_ok = False
+                await asyncio.sleep(0.5)
+                continue
+            generation, device = self.gate.generation, self.gate.tun_device
+            report = await vpn_check.bounded_check(device, self.gate.server.sockets[0].getsockname()[1])
+            if generation != self.gate.generation or not self.gate.tun_current() or device != self.gate.tun_device:
+                self.good = 0
+                continue
+            self.vpn_result = report
+            previous = self.gate.vpn_current()
+            self.gate.update_vpn(report)
+            if not previous or not report.get('ok'):
+                self.good = 0
+            if report.get('ok'):
+                emit('info', message='保护检查已通过；等待代理连续两次检测')
+            await asyncio.sleep(vpn_check.INTERVAL if report.get('ok') else 4)
+
+    async def monitor_tun(self):
+        while True:
+            managed = managed_mihomo.selected()
+            epoch = managed_mihomo.generation() if managed else None
+            if managed and epoch != self.managed_epoch:
+                self.managed_epoch = None
+                self.gate.tun_ok = self.gate.vpn_ok = False
+                self.good = 0
+                self.gate.block('内置 Mihomo 已重启或退出 · 重新执行保护检查')
+            ok, device, reason = await tun_probe()
+            if managed and (not epoch or managed_mihomo.generation() != epoch):
+                reason = ('系统防火墙规则发生变化' if (managed_mihomo.runtime() / 'filter-error').exists()
+                          else '内置 Mihomo 尚未就绪')
+                ok, device, reason = False, '', reason + ' · 受保护应用已断网'
+            self.managed_epoch = epoch if managed and ok else None
+            was_current = self.gate.tun_current()
+            self.gate.update_tun(ok, device, reason)
+            if not ok or not was_current:
+                self.good = 0
+            await asyncio.sleep(0.5)
+
+    async def status_loop(self):
+        while True:
+            if self.gate.ready and not self.gate.tun_current():
+                self.good = 0
+                self.gate.block('网络隔离状态检测超时 · 受保护应用已断网')
+            elif self.gate.ready and not self.gate.vpn_current():
+                self.good = 0
+                self.gate.block('VPN 检测已过期或未通过 · 保持阻断')
+            elif self.gate.ready and not self.gate.proxy_current():
+                self.gate.block(PROXY_EXPIRED)
+            emit('status', **self.snapshot())
+            await asyncio.sleep(0.5)
+
+    async def launch(self, target):
+        if target not in APP_LABELS:
+            raise ValueError('未知应用')
+        label = APP_LABELS[target]
+        if (managed_mihomo.bundle(HOME) / 'mihomo').is_file() and not managed_mihomo.owned_by(os.getpid()):
+            raise ValueError('请先启用内置 Mihomo')
+        if not self.gate.permitted():
+            raise ValueError('网络隔离、代理与出口必检必须全部通过，才能启动软件')
+        if self.alive(target):
+            emit('info', message='此应用已通过统一网关运行')
+            return
+        if running_targets()[target]:
+            raise ValueError('请先保存工作并完全退出当前 %s，再从这里启动；现有进程无法补加专用防火墙身份' % label)
+        if target == 'claude':
+            claude_binary()
+        elif not (CHROME if target == 'chrome' else chromium_paths(HOME)[0]).is_file():
+            raise ValueError('未安装 Google Chrome' if target == 'chrome' else '未安装 Clash Chromium')
+        result = await self.privileged('launch', target)
+        self.children[target] = result['pid']
+        await asyncio.sleep(0.7)
+        if not self.alive(target):
+            raise ValueError('应用启动后立即退出，请查看本地 applications.log')
+        emit('info', message=label + ' 已在专用防火墙身份下启动')
+
+    async def authorize(self, target):
+        use_managed = target == 'chromium' or self.managed_session or (managed_mihomo.bundle(HOME) / 'mihomo').is_file()
+        if use_managed and not managed_mihomo.owned_by(os.getpid()):
+            if not self.managed_session and any(self.alive(app) for app in APP_LABELS):
+                raise ValueError('请先退出由旧网关启动的受保护应用，再打开 Clash Chromium')
+            await asyncio.to_thread(managed_mihomo.ensure_profile, HOME)
+            self.firewall_ok = False
+            self.good = 0
+            self.gate.tun_ok = self.gate.vpn_ok = False
+            self.gate.block('正在启动内置 Mihomo · 浏览器保持断网')
+            self.gate.upstream_port = managed_mihomo.PORT
+            os.environ['CFC_REQUIRE_MANAGED'] = '1'
+            await self.privileged('prepare', 'chromium')
+            self.managed_session = True
+            save_gateway_port(self.gate.server.sockets[0].getsockname()[1], managed=True)
+            logger.info('内置 Mihomo GLOBAL 已启动，等待隔离与出口检测通过')
+        else:
+            await self.privileged('prepare')
+        emit('info', message='系统防火墙自检通过；TUN 与代理检测通过后才能启动受保护应用')
+
+    async def commands(self):
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
+        while True:
+            line = await reader.readline()
+            if not line:
+                emit('info', message='控制台连接已关闭，网关进入断网状态')
+                self.quit.set()
+                return
+            try:
+                command = json.loads(line)
+                action = command['action']
+                if action == 'launch':
+                    await self.launch(command['target'])
+                elif action == 'authorize':
+                    await self.authorize(command.get('target'))
+                elif action in ('block', 'resume'):
+                    self.set_manual(action == 'block')
+                elif action == 'quit':
+                    self.quit.set()
+                    return
+            except (ValueError, KeyError, OSError) as e:
+                emit('error', message=str(e))
+
+    async def run(self):
+        tasks = []
+        # Python 3.9 binds Event to the loop at construction. Build it inside run,
+        # never before asyncio.run() has installed the active event loop.
+        self.quit = asyncio.Event()
+        try:
+            await self.setup()
+            def stop_signal(sig):
+                emit('info', message='收到退出信号：' + str(sig))
+                self.quit.set()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                asyncio.get_running_loop().add_signal_handler(sig, stop_signal, sig)
+            tasks = [asyncio.create_task(self.monitor()), asyncio.create_task(self.monitor_tun()), asyncio.create_task(self.monitor_vpn()), asyncio.create_task(self.status_loop()),
+                     asyncio.create_task(self.commands())]
+            quit_task = asyncio.create_task(self.quit.wait())
+            done, _ = await asyncio.wait(tasks + [quit_task], return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception():
+                    raise task.exception()
+                if task is not quit_task and not self.quit.is_set():
+                    raise RuntimeError('后台任务意外结束：' + task.get_coro().__name__)
+            quit_task.cancel()
+        except Exception as e:
+            emit('fatal', message=str(e))
+        finally:
+            if self.gate:
+                await self.gate.close()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if self.check_server:
+                self.check_server.close()
+                await self.check_server.wait_closed()
+            await self.close_panel()
+            if self.log_handler:
+                logger.removeHandler(self.log_handler)
+                self.log_handler.close()
+            if self.lock:
+                self.lock.close()
+            # PF rules persist if this gateway exits; protected applications stay blocked.
+
+
+if __name__ == '__main__':
+    asyncio.run(Application().run())

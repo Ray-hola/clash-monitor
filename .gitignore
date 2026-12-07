@@ -1,0 +1,20 @@
+# Generated files and build caches
+/build/
+/checks-rs/target/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Machine-specific diagnostics and private reference material
+/*-2026-*.md
+/*-2026-*.json
+/VERIFICATION.md
+/Sources/reference/
+
+# Local credentials and runtime data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
