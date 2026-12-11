@@ -92,3 +92,193 @@ class VPNChecksTests(unittest.IsolatedAsyncioTestCase):
                 launch.assert_not_called()
         finally:
             await app.gate.close()
+
+
+def exit_report(state='unavailable'):
+    safe = state == 'safe'
+    return dict(ok=safe, backend='rust', retryable=state == 'unavailable', reason='exit ' + state,
+                checks=[dict(key=key, ok=safe if key == 'exit' else True, title=key, detail=state)
+                        for key in ('tun', 'dns', 'api_route', 'exit', 'proxy')],
+                exit=dict(state=state, diagnostics=[dict(source='fixture', kind='timeout', detail='request timeout')]))
+
+
+class ExitRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        async def echo(reader, writer):
+            try:
+                while True:
+                    data = await reader.read(1024)
+                    if not data: break
+                    writer.write(data)
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        self.upstream = await asyncio.start_server(echo, '127.0.0.1', 0)
+        self.app = Application()
+        self.app.gate = Gate(self.upstream.sockets[0].getsockname()[1], require_vpn=True)
+        self.gate = self.app.gate
+        self.gate.tun_device = 'utun4'
+        self.port = await self.gate.start()
+        self.gate.update_vpn(exit_report('safe'))
+        self.gate.healthy()
+        self.reader, self.writer = await asyncio.open_connection('127.0.0.1', self.port)
+        self.writer.write(b'initial')
+        await self.writer.drain()
+        self.assertEqual(await asyncio.wait_for(self.reader.readexactly(7), 1), b'initial')
+
+    async def asyncTearDown(self):
+        self.writer.close()
+        await self.writer.wait_closed()
+        await self.gate.close()
+        self.upstream.close()
+        await self.upstream.wait_closed()
+        await self.app.vpn_probe.close()
+
+    async def test_unknown_keeps_existing_stream_without_renewing_successful_lease(self):
+        checked = self.gate.vpn_checked
+        generation = self.gate.generation
+        for _ in range(3): self.gate.update_vpn(exit_report())
+        self.assertEqual(self.gate.vpn_checked, checked)
+        self.assertEqual(self.gate.generation, generation)
+        self.assertTrue(self.gate.permitted())
+        self.writer.write(b'alive'); await self.writer.drain()
+        self.assertEqual(await asyncio.wait_for(self.reader.readexactly(5), 1), b'alive')
+        self.gate.vpn_checked -= vpn_check.LEASE + 1
+        self.assertFalse(self.gate.permitted())
+        self.gate.update_vpn(exit_report())
+        self.assertEqual(await asyncio.wait_for(self.reader.read(1), 1), b'')
+
+    async def test_unsafe_exit_closes_existing_stream_immediately(self):
+        self.gate.update_vpn(exit_report('unsafe'))
+        self.assertFalse(self.gate.permitted())
+        self.assertEqual(await asyncio.wait_for(self.reader.read(1), 1), b'')
+
+    async def test_unknown_at_startup_never_opens_gate(self):
+        gate = Gate(7893, require_vpn=True)
+        gate.update_vpn(exit_report())
+        gate.healthy()
+        self.assertFalse(gate.permitted())
+
+    async def test_retry_success_preserves_real_stream(self):
+        import guard
+        waiting, release = asyncio.Event(), asyncio.Event()
+        count = 0
+        checked = self.gate.vpn_checked
+        async def probe(*args, **kwargs):
+            nonlocal count
+            count += 1
+            if count == 1: return exit_report()
+            waiting.set()
+            await release.wait()
+            return exit_report('safe')
+        with patch('guard.entry_probe', return_value='route'), patch.object(self.app.vpn_probe, 'probe', side_effect=probe), patch('vpn_check.RETRY_INTERVAL', 0.01):
+            task = asyncio.create_task(self.app.monitor_vpn())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                self.assertTrue(self.gate.permitted())
+                self.assertEqual(self.gate.vpn_checked, checked)
+                self.writer.write(b'retry'); await self.writer.drain()
+                self.assertEqual(await asyncio.wait_for(self.reader.readexactly(5), 1), b'retry')
+                release.set()
+                for _ in range(100):
+                    if self.gate.vpn_checked > checked: break
+                    await asyncio.sleep(0.01)
+                self.assertGreater(self.gate.vpn_checked, checked)
+                self.assertTrue(self.gate.permitted())
+            finally:
+                task.cancel(); await asyncio.gather(task, return_exceptions=True)
+
+    async def test_two_unknown_rounds_close_stream_without_extending_lease(self):
+        with patch('guard.entry_probe', return_value='route'), patch.object(self.app.vpn_probe, 'probe', return_value=exit_report()), patch('vpn_check.RETRY_INTERVAL', 0.01):
+            task = asyncio.create_task(self.app.monitor_vpn())
+            try:
+                self.assertEqual(await asyncio.wait_for(self.reader.read(1), 1), b'')
+                self.assertFalse(self.gate.vpn_current())
+                self.assertIn('重试已用尽', self.gate.last_reason)
+            finally:
+                task.cancel(); await asyncio.gather(task, return_exceptions=True)
+
+    async def test_only_exit_unavailable_can_be_retryable(self):
+        report = exit_report()
+        self.assertTrue(vpn_check.retryable(report))
+        for key in ('tun', 'dns', 'api_route', 'proxy'):
+            bad = exit_report(); next(item for item in bad['checks'] if item['key'] == key)['ok'] = False
+            self.assertFalse(vpn_check.retryable(bad))
+            with self.assertRaises(ValueError): vpn_check.validate_report(bad, 'utun4')
+        report['exit']['state'] = 'unsafe'
+        self.assertFalse(vpn_check.retryable(report))
+        with self.assertRaises(ValueError): vpn_check.validate_report(report, 'utun4')
+
+    async def test_unsafe_monitor_result_blocks_before_another_path_query(self):
+        with patch('guard.entry_probe', return_value='route') as entry, patch.object(self.app.vpn_probe, 'probe', return_value=exit_report('unsafe')):
+            task = asyncio.create_task(self.app.monitor_vpn())
+            try:
+                self.assertEqual(await asyncio.wait_for(self.reader.read(1), 1), b'')
+                self.assertFalse(self.gate.vpn_current())
+                self.assertEqual(entry.call_count, 1)
+            finally:
+                task.cancel(); await asyncio.gather(task, return_exceptions=True)
+
+    async def test_node_change_revokes_previous_exit_result_before_pool_probe(self):
+        self.app.vpn_context = ('utun4', 'old-route', None)
+        with patch('guard.entry_probe', return_value='new-route'), patch.object(self.app.health, 'probe') as health:
+            self.assertIsNotNone(await self.app.probe_proxy(self.gate.generation))
+            health.assert_not_called()
+            self.assertFalse(self.gate.vpn_current())
+            self.assertEqual(await asyncio.wait_for(self.reader.read(1), 1), b'')
+
+    async def test_safety_change_during_final_path_check_discards_old_success(self):
+        checked = self.gate.vpn_checked
+        finished = asyncio.Event()
+        calls = 0
+        async def entry():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.gate.vpn_ok = False
+                self.gate.block('isolation changed')
+                finished.set()
+            if calls > 2: await asyncio.Event().wait()
+            return 'route'
+        with patch('guard.entry_probe', side_effect=entry), patch.object(self.app.vpn_probe, 'probe', return_value=exit_report('safe')):
+            task = asyncio.create_task(self.app.monitor_vpn())
+            try:
+                await asyncio.wait_for(finished.wait(), 1)
+                await asyncio.sleep(0)
+                self.assertFalse(self.gate.vpn_ok)
+                self.assertEqual(self.gate.vpn_checked, checked)
+            finally:
+                task.cancel(); await asyncio.gather(task, return_exceptions=True)
+
+
+class VPNPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_rpc_process_is_reused_then_reaped_on_path_change(self):
+        import json
+        script = 'import sys,json; [print(' + repr(json.dumps(exit_report('safe'))) + ',flush=True) for line in sys.stdin]'
+        worker = vpn_check.VPNProbe((sys.executable, '-u', '-c', script))
+        try:
+            self.assertTrue((await worker.probe('utun4', 55065, generation='first'))['ok'])
+            first = worker.process
+            self.assertTrue((await worker.probe('utun4', 55065, generation='first'))['ok'])
+            self.assertIs(first, worker.process)
+            self.assertTrue((await worker.probe('utun4', 55065, generation='second'))['ok'])
+            self.assertIsNot(first, worker.process)
+            self.assertIsNotNone(first.returncode)
+        finally: await worker.close()
+
+    async def test_protocol_failure_and_cancellation_reap_worker(self):
+        for script in ["print('{}',flush=True)", "print('x'*270000,flush=True)"]:
+            worker = vpn_check.VPNProbe((sys.executable, '-u', '-c', script))
+            self.assertFalse((await worker.probe('utun4', 55065))['ok'])
+            self.assertIsNone(worker.process)
+        worker = vpn_check.VPNProbe((sys.executable, '-u', '-c', 'import time;time.sleep(60)'))
+        task = asyncio.create_task(worker.probe('utun4', 55065))
+        for _ in range(100):
+            if worker.process is not None: break
+            await asyncio.sleep(0.01)
+        process = worker.process
+        self.assertIsNotNone(process)
+        task.cancel(); await asyncio.gather(task, return_exceptions=True)
+        self.assertIsNone(worker.process)
+        self.assertIsNotNone(process.returncode)

@@ -100,7 +100,7 @@ pub fn exit_result(data: &Value, source: &str) -> Result<Value> {
         json!({"ok":!domestic,"ip":ip.to_string(),"country":country,"city":data["city"].as_str().unwrap_or(""),"source":source,"mullvad_exit":data["mullvad_exit_ip"]==true}),
     )
 }
-fn trace_exit(body: &str) -> Result<Value> {
+pub(crate) fn trace_exit(body: &str) -> Result<Value> {
     let mut ip = None;
     let mut country = None;
     for line in body.lines() {
@@ -122,31 +122,6 @@ fn trace_exit(body: &str) -> Result<Value> {
     exit_result(&json!({"ip":ip,"country":country}), "Cloudflare (Claude)")
 }
 
-async fn exit_ip(port: u16) -> Result<Value> {
-    let client = net::verification_client(port)?;
-    for (source, url) in [
-        ("Mullvad", "https://am.i.mullvad.net/json"),
-        ("Cloudflare (Claude)", "https://claude.ai/cdn-cgi/trace"),
-        ("IPinfo", "https://ipinfo.io/json"),
-    ] {
-        if let Ok((status, body)) = net::text(&client, url, net::BODY_LIMIT).await {
-            if (200..300).contains(&status) {
-                if source == "Cloudflare (Claude)" {
-                    if let Ok(result) = trace_exit(&body) {
-                        return Ok(result);
-                    }
-                    continue;
-                }
-                if let Ok(data) = serde_json::from_str::<Value>(&body) {
-                    if let Ok(result) = exit_result(&data, source) {
-                        return Ok(result);
-                    }
-                }
-            }
-        }
-    }
-    Err("出口与国家查询失败，不能将未知视为通过".into())
-}
 async fn resolve_api() -> Result<Vec<Ipv4Addr>> {
     let values = timeout(
         Duration::from_secs(4),
@@ -182,8 +157,11 @@ fn item(key: &str, title: &str, ok: bool, detail: String) -> Value {
 pub fn routes_ok(default: &str, low: &str, high: &str, device: &str) -> bool {
     !default.is_empty() && low == device && high == device
 }
-async fn check_inner(port: u16, expected: Option<&str>, env: &Value) -> Value {
+async fn check_inner(port: u16, expected: Option<&str>, env: &Value, client: &reqwest::Client) -> Value {
     let start = Instant::now();
+    if !net::gateway_port_allowed(port) || !proxy_ok(env, port) {
+        return failure("应用代理配置或网关端口校验失败");
+    }
     let device = match net::inspect_tun().await {
         Ok(s) => s,
         Err(reason) => return failure(&reason),
@@ -194,6 +172,36 @@ async fn check_inner(port: u16, expected: Option<&str>, env: &Value) -> Value {
     if let Err(reason) = net::inspect_entry().await {
         return failure(&reason);
     }
+    let (mut checks, exit) = combined_checks(local_checks(&device), client).await;
+    if exit["state"] == "unsafe" {
+        return report(vec![item("exit", "境外公网出口", false, exit_detail(&exit))], exit, &device, start);
+    }
+    checks.push(item("exit", "境外公网出口", exit["ok"] == true, exit_detail(&exit)));
+    let valid = proxy_ok(env, port);
+    checks.push(item(
+        "proxy",
+        "应用代理配置",
+        valid,
+        if valid {
+            "应用仅使用本地网关，NO_PROXY 为空"
+        } else {
+            "网关代理配置存在未知项、其他出口或绕过项"
+        }
+        .into(),
+    ));
+    // Recheck routing after network requests; success from an old TUN is unusable.
+    if net::inspect_tun().await.as_deref() != Ok(device.as_str())
+        || net::inspect_entry().await.is_err()
+    {
+        if let Some(tun) = checks.iter_mut().find(|s| s["key"] == "tun") {
+            tun["ok"] = json!(false);
+            tun["detail"] = json!("检测期间 TUN 或专用入口发生变化");
+        }
+    }
+    report(checks, exit, &device, start)
+}
+
+async fn local_checks(device: &str) -> Vec<Value> {
     let mut checks = Vec::new();
     let (default, low, high) = tokio::join!(
         net::route("default"),
@@ -242,7 +250,7 @@ async fn check_inner(port: u16, expected: Option<&str>, env: &Value) -> Value {
                     _ => error = true,
                 }
             }
-            api_ok = !error && !interfaces.is_empty() && interfaces.iter().all(|s| s == &device);
+            api_ok = !error && !interfaces.is_empty() && interfaces.iter().all(|s| s == device);
             api_detail = format!("解析地址路由：{}；期望 {device}", interfaces.join(", "));
         }
         Err(_) => checks.push(item(
@@ -253,53 +261,7 @@ async fn check_inner(port: u16, expected: Option<&str>, env: &Value) -> Value {
         )),
     }
     checks.push(item("api_route", "Anthropic API 路由", api_ok, api_detail));
-    let exit = match exit_ip(net::UPSTREAM).await {
-        Ok(data) => {
-            checks.push(item(
-                "exit",
-                "境外公网出口",
-                data["ok"] == true,
-                format!(
-                    "{} · {} · {}",
-                    data["ip"].as_str().unwrap_or(""),
-                    data["country"].as_str().unwrap_or(""),
-                    data["city"].as_str().unwrap_or("")
-                ),
-            ));
-            data
-        }
-        Err(_) => {
-            checks.push(item(
-                "exit",
-                "境外公网出口",
-                false,
-                "无法确认公网出口与国家".into(),
-            ));
-            json!({})
-        }
-    };
-    let valid = proxy_ok(env, port);
-    checks.push(item(
-        "proxy",
-        "应用代理配置",
-        valid,
-        if valid {
-            "应用仅使用本地网关，NO_PROXY 为空"
-        } else {
-            "网关代理配置存在未知项、其他出口或绕过项"
-        }
-        .into(),
-    ));
-    // Recheck routing after network requests; success from an old TUN is unusable.
-    if net::inspect_tun().await.as_deref() != Ok(device.as_str())
-        || net::inspect_entry().await.is_err()
-    {
-        if let Some(tun) = checks.iter_mut().find(|s| s["key"] == "tun") {
-            tun["ok"] = json!(false);
-            tun["detail"] = json!("检测期间 TUN 或专用入口发生变化");
-        }
-    }
-    report(checks, exit, &device, start)
+    checks
 }
 
 fn report(checks: Vec<Value>, exit: Value, device: &str, start: Instant) -> Value {
@@ -315,7 +277,8 @@ fn report(checks: Vec<Value>, exit: Value, device: &str, start: Instant) -> Valu
     } else {
         "VPN 必检"
     };
-    json!({"ok":ok,"checks":checks,"exit":exit,"duration_ms":start.elapsed().as_millis(),"checked_at":now(),"reason":if ok {format!("{title} 5/5 通过")} else {format!("{title}未通过：{failed}")},"backend":"rust","device":device})
+    json!({"ok":ok,"checks":checks,"exit":exit,"duration_ms":start.elapsed().as_millis(),"checked_at":now(),"reason":if ok {format!("{title} 5/5 通过")} else {format!("{title}未通过：{failed}")},"backend":"rust","device":device,
+        "retryable": !ok && checks.iter().filter(|s| s["ok"] != true).all(|s| s["key"] == "exit") && exit["state"] == "unavailable"})
 }
 
 async fn scoped_dns(client: &reqwest::Client) -> bool {
@@ -356,7 +319,7 @@ fn public_dns_answer(body: &str) -> bool {
         })
 }
 
-async fn scoped_check(port: u16, env: &Value) -> Value {
+async fn scoped_check(port: u16, env: &Value, client: &reqwest::Client) -> Value {
     let start = Instant::now();
     if !net::gateway_port_allowed(port) || !proxy_ok(env, port) {
         return failure("应用代理配置或网关端口校验失败");
@@ -367,17 +330,10 @@ async fn scoped_check(port: u16, env: &Value) -> Value {
     if let Err(reason) = net::inspect_entry().await {
         return failure(&reason);
     }
-    let client = match net::client(net::MANAGED_UPSTREAM) {
-        Ok(client) => client,
-        Err(reason) => return failure(&reason),
-    };
-    let (dns, api, exit) = tokio::join!(
-        scoped_dns(&client),
-        net::text(&client, "https://api.anthropic.com/", 16384),
-        exit_ip(net::MANAGED_UPSTREAM)
-    );
-    let api = api.is_ok_and(|(status, _)| (200..500).contains(&status));
-    let exit = exit.unwrap_or_else(|_| json!({}));
+    let (network_checks, exit) = combined_checks(scoped_network(client), client).await;
+    if exit["state"] == "unsafe" {
+        return report(vec![item("exit", "境外公网出口", false, exit_detail(&exit))], exit, net::APP_SCOPE, start);
+    }
     let scope = net::inspect_protection().await.as_deref() == Ok(net::APP_SCOPE)
         && net::inspect_entry().await.is_ok();
     let checks = vec![
@@ -392,38 +348,13 @@ async fn scoped_check(port: u16, env: &Value) -> Value {
             }
             .into(),
         ),
-        item(
-            "dns",
-            "代理内 DNS",
-            dns,
-            if dns {
-                "通过代理执行加密 DNS 验证"
-            } else {
-                "代理内的 DNS 查询未通过"
-            }
-            .into(),
-        ),
-        item(
-            "api_route",
-            "Anthropic HTTPS",
-            api,
-            if api {
-                "已通过专用代理验证目标 TLS"
-            } else {
-                "目标 TLS 或 HTTPS 请求失败"
-            }
-            .into(),
-        ),
+        network_checks[0].clone(),
+        network_checks[1].clone(),
         item(
             "exit",
             "境外公网出口",
             exit["ok"] == true,
-            if exit["ok"] == true {
-                "出口检查通过"
-            } else {
-                "无法确认符合要求的公网出口"
-            }
-            .into(),
+            exit_detail(&exit),
         ),
         item(
             "proxy",
@@ -434,16 +365,75 @@ async fn scoped_check(port: u16, env: &Value) -> Value {
     ];
     report(checks, exit, net::APP_SCOPE, start)
 }
-pub async fn check(port: u16, expected: Option<&str>, env: &Value) -> Value {
-    if expected == Some(net::APP_SCOPE) {
-        return match timeout(Duration::from_secs(20), scoped_check(port, env)).await {
-            Ok(report) => report,
-            Err(_) => failure("应用保护检查超时，保持阻断"),
-        };
+// Stop waiting as soon as explicit unsafe evidence or a failed local check arrives.
+async fn combined_checks<F>(local: F, client: &reqwest::Client) -> (Vec<Value>, Value)
+where F: std::future::Future<Output=Vec<Value>> {
+    tokio::pin!(local);
+    let exit = crate::exit::query(client);
+    tokio::pin!(exit);
+    tokio::select! {
+        checks = &mut local => {
+            if checks.iter().any(|item| item["ok"] != true) { (checks, json!({})) }
+            else { (checks, exit.await) }
+        },
+        result = &mut exit => {
+            if result["state"] == "unsafe" { (Vec::new(), result) }
+            else { (local.await, result) }
+        }
     }
-    match timeout(Duration::from_secs(20), check_inner(port, expected, env)).await {
+}
+
+async fn scoped_network(client: &reqwest::Client) -> Vec<Value> {
+    let (dns, api) = tokio::join!(scoped_dns(client), net::text(client, "https://api.anthropic.com/", 16384));
+    let api = api.is_ok_and(|(status, _)| (200..500).contains(&status));
+    vec![item("dns", "代理内 DNS", dns, if dns { "通过代理执行加密 DNS 验证" } else { "代理内的 DNS 查询未通过" }.into()),
+         item("api_route", "Anthropic HTTPS", api, if api { "已通过专用代理验证目标 TLS" } else { "目标 TLS 或 HTTPS 请求失败" }.into())]
+}
+
+fn exit_detail(exit: &Value) -> String {
+    if exit["ok"] == true {
+        format!("{} · {} · {}", exit["ip"].as_str().unwrap_or(""),
+                exit["country"].as_str().unwrap_or(""), exit["city"].as_str().unwrap_or(""))
+    } else {
+        exit["reason"].as_str().unwrap_or("出口查询结果无效").into()
+    }
+}
+
+async fn check_with_client(port: u16, expected: Option<&str>, env: &Value, client: &reqwest::Client) -> Value {
+    let task = async {
+        if expected == Some(net::APP_SCOPE) { scoped_check(port, env, client).await }
+        else { check_inner(port, expected, env, client).await }
+    };
+    match timeout(Duration::from_secs(12), task).await {
         Ok(report) => report,
-        Err(_) => failure("VPN 必检超时，保持阻断"),
+        Err(_) => failure("VPN 整轮检查超时（12 秒），无法确认本地必检状态，保持阻断"),
+    }
+}
+
+pub async fn check(port: u16, expected: Option<&str>, env: &Value) -> Value {
+    let upstream = if expected == Some(net::APP_SCOPE) { net::MANAGED_UPSTREAM } else { net::UPSTREAM };
+    match net::verification_client(upstream) {
+        Ok(client) => check_with_client(port, expected, env, &client).await,
+        Err(reason) => failure(&reason),
+    }
+}
+
+pub async fn run(port: u16, expected: Option<&str>) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    if !net::gateway_port_allowed(port) || expected.is_none() { return Err("无效检测入口".into()); }
+    let upstream = if expected == Some(net::APP_SCOPE) { net::MANAGED_UPSTREAM } else { net::UPSTREAM };
+    let client = net::verification_client(upstream)?;
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    loop {
+        let mut bytes = Vec::new();
+        let count = (&mut reader).take(8193).read_until(b'\n', &mut bytes).await.map_err(|_| "检测指令读取失败")?;
+        if count == 0 { return Ok(()); }
+        if bytes.len() > 8192 || !bytes.ends_with(b"\n") { return Err("检测指令过长或不完整".into()); }
+        let input: Value = serde_json::from_slice(&bytes).map_err(|_| "检测指令无效")?;
+        let report = check_with_client(port, expected, &input["proxy_env"], &client).await;
+        output.write_all(format!("{report}\n").as_bytes()).await.map_err(|_| "检测输出已关闭")?;
+        output.flush().await.map_err(|_| "检测输出已关闭")?;
     }
 }
 

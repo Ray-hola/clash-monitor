@@ -175,9 +175,11 @@ mod tests {
         });
         let url = format!("https://localhost:{port}/robots.txt");
         let untrusted = Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
-        let rejected = check(&untrusted, &url).await;
+        let error = untrusted.get(&url).send().await.unwrap_err();
+        let rejected = crate::exit::network_error(error);
         assert_eq!(rejected["ok"], false);
-        assert_eq!(rejected["kind"], "connection");
+        assert_eq!(rejected["state"], "unsafe", "{rejected}");
+        assert_eq!(rejected["kind"], "tls_certificate");
         let trusted = Client::builder().no_proxy()
             .add_root_certificate(reqwest::Certificate::from_pem(&cert).unwrap())
             .timeout(Duration::from_secs(3)).build().unwrap();

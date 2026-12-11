@@ -1,0 +1,125 @@
+{
+  "version": "0.5.12",
+  "duration_seconds": 181.6,
+  "samples": [
+    {
+      "at_seconds": 0.3,
+      "workers": {
+        "health": 1,
+        "exit": 1
+      },
+      "protected_https": {
+        "exit": 0,
+        "response": "200 200"
+      },
+      "external_http": {
+        "exit": 0,
+        "response": "000 200"
+      }
+    },
+    {
+      "at_seconds": 30.3,
+      "workers": {
+        "health": 1,
+        "exit": 1
+      },
+      "protected_https": {
+        "exit": 0,
+        "response": "200 200"
+      },
+      "external_http": {
+        "exit": 0,
+        "response": "000 200"
+      }
+    },
+    {
+      "at_seconds": 60.3,
+      "workers": {
+        "health": 1,
+        "exit": 1
+      },
+      "protected_https": {
+        "exit": 0,
+        "response": "200 200"
+      },
+      "external_http": {
+        "exit": 0,
+        "response": "000 200"
+      }
+    },
+    {
+      "at_seconds": 90.3,
+      "workers": {
+        "health": 1,
+        "exit": 1
+      },
+      "protected_https": {
+        "exit": 0,
+        "response": "200 200"
+      },
+      "external_http": {
+        "exit": 0,
+        "response": "000 200"
+      }
+    },
+    {
+      "at_seconds": 120.4,
+      "workers": {
+        "health": 1,
+        "exit": 1
+      },
+      "protected_https": {
+        "exit": 0,
+        "response": "200 200"
+      },
+      "external_http": {
+        "exit": 0,
+        "response": "000 200"
+      }
+    },
+    {
+      "at_seconds": 150.3,
+      "workers": {
+        "health": 1,
+        "exit": 1
+      },
+      "protected_https": {
+        "exit": 0,
+        "response": "200 200"
+      },
+      "external_http": {
+        "exit": 0,
+        "response": "000 200"
+      }
+    },
+    {
+      "at_seconds": 180.4,
+      "workers": {
+        "health": 1,
+        "exit": 1
+      },
+      "protected_https": {
+        "exit": 0,
+        "response": "200 200"
+      },
+      "external_http": {
+        "exit": 0,
+        "response": "000 200"
+      }
+    }
+  ],
+  "distinct_workers": {
+    "health": 1,
+    "exit": 1
+  },
+  "exit_pool_starts": 0,
+  "blocks": {},
+  "diagnostics": {
+    "Cloudflare (Claude) / verified_response": 17,
+    "IPinfo / verified_response": 17,
+    "Mullvad / verified_response": 14,
+    "Mullvad / timeout": 3
+  },
+  "temporary_rounds": 0,
+  "retained_connections": 0
+}

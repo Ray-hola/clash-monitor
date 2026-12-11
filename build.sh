@@ -36,7 +36,7 @@ p=pathlib.Path(sys.argv[1])/'Contents/Info.plist'
 with p.open('wb') as f:
     plistlib.dump(dict(CFBundleName='Clash Monitor', CFBundleDisplayName='Clash Monitor',
         CFBundleIdentifier='local.clashforclaude.app', CFBundleExecutable='ClashForClaude',
-        CFBundlePackageType='APPL', CFBundleShortVersionString='0.5.11', CFBundleVersion='20', CFBundleIconFile='AppIcon',
+        CFBundlePackageType='APPL', CFBundleShortVersionString='0.5.12', CFBundleVersion='21', CFBundleIconFile='AppIcon',
         CFBundleURLTypes=[dict(CFBundleURLName='local.clashforclaude.launch', CFBundleURLSchemes=['clashforclaude'])],
         LSMinimumSystemVersion='13.0', NSHighResolutionCapable=True,
         NSPrincipalClass='NSApplication'), f)
@@ -63,7 +63,7 @@ else:
 with (app/'Contents/Info.plist').open('wb') as f:
     plistlib.dump(dict(CFBundleName='Claude Gateway', CFBundleDisplayName='Claude · 受保护入口',
         CFBundleIdentifier='local.clashforclaude.claude-entry',CFBundleExecutable='ClaudeGateway',
-        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.11',CFBundleVersion='20',
+        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.12',CFBundleVersion='21',
         CFBundleIconFile=icon,LSUIElement=True,LSMinimumSystemVersion='13.0',NSHighResolutionCapable=True),f)
 PY
 /usr/bin/codesign --force --sign - "$DOCK_APP"
@@ -82,7 +82,7 @@ p=pathlib.Path(sys.argv[1])/'Contents/Info.plist'
 with p.open('wb') as f:
     plistlib.dump(dict(CFBundleName='Clash Monitor Checks',CFBundleDisplayName='Clash Monitor · 完整检测',
         CFBundleIdentifier='local.clashforclaude.checks',CFBundleExecutable='ClashForClaudeChecks',
-        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.11',CFBundleVersion='20',CFBundleIconFile='AppIcon',
+        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.12',CFBundleVersion='21',CFBundleIconFile='AppIcon',
         CFBundleURLTypes=[dict(CFBundleURLName='local.clashforclaude.checks.gateway',CFBundleURLSchemes=['clashforclaude-checks'])],
         LSUIElement=True,LSMinimumSystemVersion='13.0',NSHighResolutionCapable=True,NSPrincipalClass='NSApplication'),f)
 PY

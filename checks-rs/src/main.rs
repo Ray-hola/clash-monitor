@@ -1,3 +1,4 @@
+mod exit;
 mod gateway;
 mod health;
 mod net;
@@ -28,6 +29,9 @@ async fn main() {
     match mode {
         "health" => {
             if health::run(port).await.is_err() { std::process::exit(1); }
+        }
+        "vpn-serve" => {
+            if vpn::run(port, device).await.is_err() { std::process::exit(1); }
         }
         "serve" => server::run(port).await,
         "vpn" if port > 0 => {

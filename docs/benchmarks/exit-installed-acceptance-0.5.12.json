@@ -1,0 +1,11 @@
+{
+  "version": "0.5.12",
+  "tested_installed_sources": true,
+  "installed_matches_source": true,
+  "signature_verified": true,
+  "tests": 11,
+  "failures": 0,
+  "errors": 0,
+  "duration_seconds": 0.195,
+  "fault_injection": "isolated real TCP relay; synthetic exit reports; host routes unchanged"
+}

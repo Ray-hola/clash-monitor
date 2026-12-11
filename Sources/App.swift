@@ -30,6 +30,7 @@ struct VPNCheckRow: Identifiable {
     @Published var download = 0
     @Published var port = 0
     @Published var vpnReady = false
+    var vpnRetrying: Bool { vpnReady && vpnReason.hasPrefix("出口查询暂时不可用") }
     @Published var vpnReason = "等待 VPN 必检"
     @Published var vpnChecks: [VPNCheckRow] = []
     private var process: Process?
@@ -217,7 +218,7 @@ struct Dashboard: View {
                 HStack(spacing: 14) {
                     Circle().fill(stateColor).frame(width: 7, height: 7)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(guardModel.ready ? "所有必检均已通过" : (guardModel.fatal ? "网关未就绪" : (guardModel.firewall ? "受保护应用已断网" : "等待启用保护")))
+                        Text(guardModel.ready ? (guardModel.vpnRetrying ? "保护有效 · 出口查询重试中" : "所有必检均已通过") : (guardModel.fatal ? "网关未就绪" : (guardModel.firewall ? "受保护应用已断网" : "等待启用保护")))
                             .font(.system(size: 14, weight: .semibold)).foregroundStyle(stateColor)
                         Text(guardModel.reason).font(.system(size: 12)).foregroundStyle(ConsoleTheme.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -250,7 +251,7 @@ struct Dashboard: View {
                     HStack {
                         Text("启动前检查").font(.system(size: 14, weight: .semibold))
                         Spacer()
-                        Text(guardModel.vpnReady ? "5 / 5 通过" : "未通过则禁止启动")
+                        Text(guardModel.vpnReady ? (guardModel.vpnRetrying ? "上次验证有效 · 正在重试" : "5 / 5 通过") : "未通过则禁止启动")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(guardModel.vpnReady ? ConsoleTheme.accent : ConsoleTheme.warning)
                     }
@@ -266,7 +267,7 @@ struct Dashboard: View {
                             Spacer(minLength: 0)
                         }
                     }
-                    Text("后台定期检查；每次启动应用前重新核验。失败、超时或结果未知时保持阻断。")
+                    Text("启动前重新核验。出口查询暂时失败会在原有效期内重试；明确不安全、其他必检失败或重试用尽时阻断。")
                         .font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted).lineSpacing(3)
                 }.consoleCard()
 

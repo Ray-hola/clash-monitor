@@ -1,0 +1,27 @@
+{
+  "manual_block": {
+    "protected_https": {
+      "exit": 28,
+      "response": "000 000",
+      "error": "curl: (28) Proxy CONNECT aborted due to timeout"
+    },
+    "external_http": {
+      "exit": 0,
+      "response": "000 200",
+      "error": ""
+    },
+    "external_https": {
+      "exit": 0,
+      "response": "200 200",
+      "error": ""
+    }
+  },
+  "recovered_https": [
+    {
+      "attempt": 1,
+      "exit": 0,
+      "response": "200 200",
+      "error": ""
+    }
+  ]
+}
