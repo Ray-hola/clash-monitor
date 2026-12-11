@@ -1,0 +1,10 @@
+{
+  "protected_gateway": {
+    "exit": 0,
+    "response": "200 200"
+  },
+  "external_proxy": {
+    "exit": 0,
+    "response": "200 200"
+  }
+}

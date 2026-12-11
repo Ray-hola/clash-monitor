@@ -1,0 +1,45 @@
+{
+  "version": "0.5.12",
+  "tcp_udp_checks": {
+    "setgid_denied": true,
+    "setegid_denied": true,
+    "setgroups_denied": true,
+    "setuid_root_denied": true,
+    "gateway_expected": true,
+    "gateway_roundtrip": true,
+    "other_local_tcp": true,
+    "ipv6_tcp": true,
+    "proxy_port_7893_bypass": true,
+    "external_tcp": true,
+    "descendant_inherits_block": true,
+    "udp4_blocked": true,
+    "udp6_blocked": true
+  },
+  "gateway_closed_checks": {
+    "setgid_denied": true,
+    "setegid_denied": true,
+    "setgroups_denied": true,
+    "setuid_root_denied": true,
+    "gateway_expected": true,
+    "other_local_tcp": true,
+    "ipv6_tcp": true,
+    "proxy_port_7893_bypass": true,
+    "external_tcp": true,
+    "descendant_inherits_block": true,
+    "udp4_blocked": true,
+    "udp6_blocked": true
+  },
+  "icmp_baseline": {
+    "socket_created": true,
+    "send_succeeded": true,
+    "echo_received": true
+  },
+  "icmp_isolated": {
+    "socket_created": true,
+    "send_succeeded": true,
+    "echo_received": true
+  },
+  "non_tcp_udp_bypass_demonstrated": true,
+  "production_rules_unchanged": true,
+  "production_pf_still_enabled": true
+}

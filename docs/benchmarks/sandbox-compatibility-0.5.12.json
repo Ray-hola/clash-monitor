@@ -1,0 +1,24 @@
+{
+  "simple_child": {
+    "gateway_allowed": true,
+    "other_tcp_denied": true,
+    "icmp4_denied": true,
+    "udp4_denied": true
+  },
+  "chrome_with_strict_profile": {
+    "exit": 21,
+    "page_loaded": false,
+    "reason": "ProcessSingleton Unix socket bind denied"
+  },
+  "chrome_with_unix_listener_profile": {
+    "exit": -5,
+    "page_loaded": false,
+    "reason": "Network/GPU processes fail sandbox reinitialization with EPERM"
+  },
+  "chrome_control": {
+    "exit": 0,
+    "page_loaded": true
+  },
+  "original_browser_sandbox_disabled": false,
+  "production_policy_modified": false
+}
