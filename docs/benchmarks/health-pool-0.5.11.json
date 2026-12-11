@@ -1,0 +1,79 @@
+{
+  "samples": 6,
+  "connection_budget_seconds": 4,
+  "warmup_requests": [
+    {
+      "ok": false,
+      "ms": 5006.08175
+    },
+    {
+      "ok": true,
+      "ms": 1610.205917
+    }
+  ],
+  "requests": {
+    "fresh": [
+      {
+        "ok": true,
+        "ms": 1249.9343749999996
+      },
+      {
+        "ok": true,
+        "ms": 1277.8454999999997
+      },
+      {
+        "ok": true,
+        "ms": 1227.0902499999997
+      },
+      {
+        "ok": true,
+        "ms": 1195.601625
+      },
+      {
+        "ok": true,
+        "ms": 1318.0524169999987
+      },
+      {
+        "ok": true,
+        "ms": 1204.1235839999995
+      }
+    ],
+    "persistent": [
+      {
+        "ok": true,
+        "ms": 349.30595800000043
+      },
+      {
+        "ok": true,
+        "ms": 318.9645419999998
+      },
+      {
+        "ok": true,
+        "ms": 331.13141699999994
+      },
+      {
+        "ok": true,
+        "ms": 315.9576669999993
+      },
+      {
+        "ok": true,
+        "ms": 448.155667
+      },
+      {
+        "ok": true,
+        "ms": 386.12179199999906
+      }
+    ]
+  },
+  "fresh": {
+    "successes": 6,
+    "failures": 0,
+    "median_success_ms": 1238.5123124999996
+  },
+  "persistent": {
+    "successes": 6,
+    "failures": 0,
+    "median_success_ms": 340.2186875000002
+  },
+  "observed_worker_pids": 1
+}

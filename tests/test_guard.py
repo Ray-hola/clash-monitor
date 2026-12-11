@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'Sources'))
-from guard import Application, Gate, ProxyFailure, TUN_LEASE, curl_probe, validate_entry, tun_configuration, tun_probe, validate_tun_device, gateway_port, save_gateway_port, protected_instances
+from guard import Application, Gate, ProxyFailure, TUN_LEASE, validate_entry, tun_configuration, tun_probe, validate_tun_device, gateway_port, save_gateway_port, protected_instances
 from firewall import app_arguments, rules, child_args, require_login_session
 from guard import CLASH_CONFIG
 
@@ -249,6 +249,21 @@ class EntryTests(unittest.TestCase):
 
 
 class ListenerCacheTests(unittest.TestCase):
+    def test_route_change_invalidates_pool_but_latency_history_does_not(self):
+        import guard
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory, 'config.yaml')
+            config.write_text(json.dumps([dict(port=7893, listen='127.0.0.1', type='mixed', proxy='secure')]))
+            proxies = {'secure': dict(type='Selector', now='one', all=['one', 'two']),
+                       'one': dict(type='Vless'), 'two': dict(type='Vless')}
+            with patch('guard.CLASH_CONFIG', config), patch('guard.managed_mihomo.selected', return_value=False), patch('guard.clash_proxies', return_value=proxies), patch('guard.subprocess.run', side_effect=lambda *a, **kw: SimpleNamespace(returncode=0, stdout=config.read_text())):
+                first = guard.inspect_entry()
+                proxies['one']['history'] = [{'delay': 123}]
+                self.assertEqual(guard.inspect_entry(), first)
+                proxies['secure']['now'] = 'two'
+                self.assertNotEqual(guard.inspect_entry(), first)
+        guard.listener_json.cache_clear()
+
     def test_cached_metadata_never_caches_live_proxy_safety(self):
         import guard
         with tempfile.TemporaryDirectory() as directory:
@@ -530,7 +545,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         async def fake_tun():
             return state['tun'], 'utun4' if state['tun'] else '', 'enabled' if state['tun'] else 'disabled'
 
-        async def good_proxy(port, retry=False):
+        async def good_proxy(port, retry=False, generation=None):
             return None
 
         async def until(predicate, timeout=4):
@@ -539,7 +554,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(time.monotonic(), deadline)
                 await asyncio.sleep(0.02)
 
-        with patch('guard.tun_probe', side_effect=fake_tun), patch('guard.entry_probe', return_value=None), patch('guard.curl_probe', side_effect=good_proxy):
+        with patch('guard.tun_probe', side_effect=fake_tun), patch('guard.entry_probe', return_value=None), patch.object(app.health, 'probe', side_effect=good_proxy):
             tasks = [asyncio.create_task(app.monitor_tun()), asyncio.create_task(app.monitor())]
             try:
                 await until(self.gate.permitted)
@@ -603,12 +618,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         app.good = 1
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def delayed_probe(port, retry=False):
+        async def delayed_probe(port, retry=False, generation=None):
             started.set()
             await release.wait()
             return None
 
-        with patch('guard.entry_probe', return_value=None), patch('guard.curl_probe', side_effect=delayed_probe):
+        with patch('guard.entry_probe', return_value=None), patch.object(app.health, 'probe', side_effect=delayed_probe):
             task = asyncio.create_task(app.monitor())
             try:
                 await asyncio.wait_for(started.wait(), 1)
@@ -630,14 +645,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = await self.connect()
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def proxy(port, retry=False):
+        async def proxy(port, retry=False, generation=None):
             if not retry:
                 return ProxyFailure('TLS timeout', 'curl_exit=28', tls_timeout=True)
             started.set()
             await release.wait()
             return None
 
-        with patch('guard.entry_probe', return_value=None) as entry, patch('guard.curl_probe', side_effect=proxy), self.assertLogs('cfc.gateway') as logs:
+        with patch('guard.entry_probe', return_value=None) as entry, patch.object(app.health, 'probe', side_effect=proxy), self.assertLogs('cfc.gateway') as logs:
             task = asyncio.create_task(app.monitor())
             try:
                 await asyncio.wait_for(started.wait(), 1)
@@ -668,7 +683,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         calls = []
 
-        async def proxy(port, retry=False):
+        async def proxy(port, retry=False, generation=None):
             calls.append(retry)
             self.assertTrue(retry, 'offline probes must use the longer handshake timeout')
             if len(calls) == 1:
@@ -677,7 +692,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.gate.permitted(), 'one successful retry cannot reopen the gate')
             return None
 
-        with patch('guard.entry_probe', return_value=None), patch('guard.curl_probe', side_effect=proxy), self.assertLogs('cfc.gateway') as logs:
+        with patch('guard.entry_probe', return_value=None), patch.object(app.health, 'probe', side_effect=proxy), self.assertLogs('cfc.gateway') as logs:
             task = asyncio.create_task(app.monitor())
             try:
                 self.assertEqual(await asyncio.wait_for(reader.readexactly(9), 4), b'recovered')
@@ -700,7 +715,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(reader.readexactly(2), 1), b'up')
         last_success = self.gate.last_success
         failure = ProxyFailure('TLS timeout', 'curl_exit=28', tls_timeout=True)
-        with patch('guard.PROXY_LEASE', 0.25), patch('guard.entry_probe', return_value=None), patch('guard.curl_probe', return_value=failure) as probe, self.assertLogs('cfc.gateway'):
+        with patch('guard.PROXY_LEASE', 0.25), patch('guard.entry_probe', return_value=None), patch.object(app.health, 'probe', return_value=failure) as probe, self.assertLogs('cfc.gateway'):
             task = asyncio.create_task(app.monitor())
             try:
                 self.assertEqual(await asyncio.wait_for(reader.read(1), 1), b'')
@@ -714,6 +729,76 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    async def test_retry_can_finish_after_idle_lease_without_watchdog_closing_stream(self):
+        app = Application()
+        app.gate = self.gate
+        app.firewall_ok = True
+        self.gate.healthy()
+        self.gate.last_success -= 0.1
+        old_success = self.gate.last_success
+        generation = self.gate.generation
+        reader, writer = await self.connect()
+        retry_started = asyncio.Event()
+        async def probe(port, retry=False, generation=None):
+            if not retry:
+                await asyncio.sleep(0.2)
+                return ProxyFailure('timeout', 'fixture', request_timeout=True)
+            retry_started.set()
+            await asyncio.sleep(0.4)
+            return None
+        with patch('guard.PROXY_LEASE', 0.25), patch('guard.PROBE_CYCLE_BUDGET', 1), patch('guard.entry_probe', return_value=None), patch.object(app.health, 'probe', side_effect=probe), patch('guard.emit'):
+            tasks = [asyncio.create_task(app.monitor()), asyncio.create_task(app.status_loop())]
+            try:
+                await asyncio.wait_for(retry_started.wait(), 1)
+                await asyncio.sleep(0.32)  # The watchdog has checked the expired idle lease.
+                writer.write(b'still connected')
+                await writer.drain()
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(15), 1), b'still connected')
+                await asyncio.sleep(0.1)
+                self.assertGreater(self.gate.last_success, old_success)
+                self.assertEqual(self.gate.generation, generation)
+                self.assertEqual(self.gate.probe_deadline, 0)
+                self.assertTrue(self.gate.permitted())
+            finally:
+                writer.close()
+                for task in tasks: task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_stalled_cycle_is_bounded_and_cannot_keep_stream_open(self):
+        app = Application()
+        app.gate = self.gate
+        app.firewall_ok = True
+        self.gate.healthy()
+        old_success = self.gate.last_success
+        reader, writer = await self.connect()
+        async def stalled(*args, **kwargs):
+            await asyncio.Event().wait()
+        with patch('guard.PROXY_LEASE', 0.05), patch('guard.PROBE_CYCLE_BUDGET', 0.15), patch('guard.entry_probe', return_value=None), patch.object(app.health, 'probe', side_effect=stalled):
+            task = asyncio.create_task(app.monitor())
+            try:
+                self.assertEqual(await asyncio.wait_for(reader.read(1), 1), b'')
+                self.assertLess(time.monotonic() - old_success, 0.5)
+                self.assertFalse(self.gate.permitted())
+                self.assertEqual(self.gate.probe_deadline, 0)
+            finally:
+                writer.close()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_vpn_failure_revokes_inflight_retry_immediately(self):
+        self.gate.require_vpn = True
+        self.gate.update_vpn(dict(ok=True, reason='valid'))
+        self.gate.healthy()
+        self.gate.probe_deadline = time.monotonic() + 9
+        reader, writer = await self.connect()
+        writer.write(b'up')
+        await writer.drain()
+        self.assertEqual(await reader.readexactly(2), b'up')
+        self.gate.update_vpn(dict(ok=False, reason='VPN failed'))
+        self.assertEqual(self.gate.probe_deadline, 0)
+        self.assertEqual(await asyncio.wait_for(reader.read(1), 0.2), b'')
+        writer.close()
+
     async def test_response_timeout_retries_without_closing_healthy_stream(self):
         app = Application()
         app.gate = self.gate
@@ -723,13 +808,13 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = await self.connect()
         retried = asyncio.Event()
         release = asyncio.Event()
-        async def proxy(port, retry=False):
+        async def proxy(port, retry=False, generation=None):
             if not retry:
                 return ProxyFailure('response timeout', 'curl_exit=28', request_timeout=True)
             retried.set()
             await release.wait()
             return None
-        with patch('guard.entry_probe', return_value=None), patch('guard.curl_probe', side_effect=proxy):
+        with patch('guard.entry_probe', return_value=None), patch.object(app.health, 'probe', side_effect=proxy):
             task = asyncio.create_task(app.monitor())
             try:
                 await asyncio.wait_for(retried.wait(), 1)
@@ -744,27 +829,6 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-
-
-class ProxyProbeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_only_timeout_after_connect_and_before_tls_is_retryable(self):
-        for result, output, retryable in ((28, b'200 0.000000 000', True),
-                                          (28, b'000 0.000000 000', False),
-                                          (28, b'200 1.150000 000', False),
-                                          (60, b'200 0.000000 000', False),
-                                          (0, b'200 1.000000 503', False)):
-            with self.subTest(result=result, output=output):
-                async def communicate():
-                    return output, None
-
-                process = SimpleNamespace(returncode=result, communicate=communicate)
-                with patch('guard.asyncio.create_subprocess_exec', return_value=process) as spawn:
-                    failure = await curl_probe(7893, retry=True)
-                self.assertEqual(failure.tls_timeout, retryable)
-                self.assertEqual(failure.request_timeout, result == 28 and output == b'200 1.150000 000')
-                args = spawn.call_args.args
-                self.assertEqual(args[args.index('--connect-timeout') + 1], '4')
-                self.assertIn(f'curl_exit={result}', failure.detail)
 
 
 if __name__ == '__main__':

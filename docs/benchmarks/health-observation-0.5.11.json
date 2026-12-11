@@ -1,0 +1,111 @@
+{
+  "cycle_budget_seconds": 15.0,
+  "duration_seconds": 188.5,
+  "samples": [
+    {
+      "at_seconds": 0.2,
+      "worker_instances": 1,
+      "protected": {
+        "ok": false,
+        "http": "000",
+        "exit": 35
+      },
+      "external": {
+        "ok": false,
+        "http": "000",
+        "exit": 35
+      }
+    },
+    {
+      "at_seconds": 30.2,
+      "worker_instances": 1,
+      "protected": {
+        "ok": false,
+        "http": "000",
+        "exit": 28
+      },
+      "external": {
+        "ok": true,
+        "http": "200",
+        "exit": 0
+      }
+    },
+    {
+      "at_seconds": 60.2,
+      "worker_instances": 1,
+      "protected": {
+        "ok": false,
+        "http": "000",
+        "exit": 28
+      },
+      "external": {
+        "ok": false,
+        "http": "000",
+        "exit": 35
+      }
+    },
+    {
+      "at_seconds": 90.2,
+      "worker_instances": 1,
+      "protected": {
+        "ok": false,
+        "http": "000",
+        "exit": 28
+      },
+      "external": {
+        "ok": true,
+        "http": "200",
+        "exit": 0
+      }
+    },
+    {
+      "at_seconds": 120.2,
+      "worker_instances": 1,
+      "protected": {
+        "ok": false,
+        "http": "000",
+        "exit": 28
+      },
+      "external": {
+        "ok": false,
+        "http": "000",
+        "exit": 35
+      }
+    },
+    {
+      "at_seconds": 150.2,
+      "worker_instances": 1,
+      "protected": {
+        "ok": false,
+        "http": "000",
+        "exit": 28
+      },
+      "external": {
+        "ok": false,
+        "http": "000",
+        "exit": 35
+      }
+    },
+    {
+      "at_seconds": 180.2,
+      "worker_instances": 1,
+      "protected": {
+        "ok": false,
+        "http": "000",
+        "exit": 28
+      },
+      "external": {
+        "ok": true,
+        "http": "200",
+        "exit": 0
+      }
+    }
+  ],
+  "distinct_workers": 3,
+  "blocks": {
+    "VPN 必检未通过：境外公网出口": 2,
+    "HTTPS 健康探测暂时超时": 1
+  },
+  "worker_starts": 5,
+  "native_retries": 0
+}

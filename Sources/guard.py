@@ -6,6 +6,7 @@ import ctypes
 import fcntl
 from functools import lru_cache
 import http.client
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -20,9 +21,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import NamedTuple
 import vpn_check
 import managed_mihomo
+from health_probe import HealthProbe, ProxyFailure, rpc_timeout
 
 HOME = pathlib.Path.home()
 SUPPORT = HOME / 'Library/Application Support/ClashForClaude'
@@ -33,9 +34,11 @@ PANEL_SOCKET_NAME = 'proxy-panel.sock'
 CHROME = pathlib.Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
 PROFILE = HOME / 'Library/Application Support/ClashChrome/Profile'
 APP_LABELS = {'claude': 'Claude', 'chrome': 'Clash Chrome', 'chromium': 'Clash Chromium'}
-PROBE_URL = 'https://claude.ai/robots.txt'
 TUN_LEASE = 2.0
 PROXY_LEASE = 9.0
+ENTRY_PROBE_TIMEOUT = 2.0
+PROBE_CYCLE_BUDGET = 2 * (ENTRY_PROBE_TIMEOUT + rpc_timeout(UPSTREAM_PORT)) + 1
+MANAGED_PROBE_CYCLE_BUDGET = 2 * (ENTRY_PROBE_TIMEOUT + rpc_timeout(managed_mihomo.PORT)) + 1
 PROXY_EXPIRED = '代理健康检测已过期 · 网关已阻断'
 RECOVERY_WAIT = 120.0
 MAX_PENDING = 128
@@ -45,17 +48,6 @@ logger = logging.getLogger('cfc.gateway')
 def chromium_paths(home):
     return (home / 'Applications/Clash Chromium.app/Contents/Helpers/Chromium.app/Contents/MacOS/Chromium',
             home / 'Library/Application Support/ClashChromium/Profile')
-
-
-class ProxyFailure(NamedTuple):
-    reason: str
-    detail: str
-    tls_timeout: bool = False
-    request_timeout: bool = False
-
-    @property
-    def retryable(self):
-        return self.tls_timeout or self.request_timeout
 
 
 def error_kind(error):
@@ -237,15 +229,29 @@ def clash_proxies():
 
 
 def inspect_entry():
-    port = managed_mihomo.PORT if managed_mihomo.selected() else UPSTREAM_PORT
-    validate_entry(entry_listeners(), clash_proxies(), port)
-    return True
+    managed = managed_mihomo.selected()
+    port = managed_mihomo.PORT if managed else UPSTREAM_PORT
+    config = managed_mihomo.runtime() / 'listeners.json' if managed else CLASH_CONFIG
+    stamp = listener_stamp(config)
+    listeners, proxies = entry_listeners(), clash_proxies()
+    validate_entry(listeners, proxies, port)
+    selected = next(item['proxy'] for item in listeners if item.get('port') == port)
+    route = []
+    while True:
+        node = proxies[selected]
+        kind = str(node.get('type', '')).lower()
+        route.append((selected, kind))
+        if kind not in {'selector', 'fallback', 'urltest', 'loadbalance'}:
+            break
+        selected = node['now']
+    if listener_stamp(config) != stamp:
+        raise ValueError('检测期间 Clash 专用入口配置发生变化')
+    return hashlib.sha256(json.dumps((stamp, route), ensure_ascii=False).encode()).hexdigest()
 
 
 async def entry_probe():
     try:
-        await asyncio.wait_for(asyncio.to_thread(inspect_entry), 2)
-        return None
+        return await asyncio.wait_for(asyncio.to_thread(inspect_entry), ENTRY_PROBE_TIMEOUT)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException,
             subprocess.TimeoutExpired, asyncio.TimeoutError) as e:
         detail = str(e) if isinstance(e, ValueError) else error_kind(e)
@@ -259,6 +265,7 @@ class Gate:
         self.ready = False
         self.manual = False
         self.last_success = 0.0
+        self.probe_deadline = 0.0
         self.generation = 0
         self.connections = set()
         self.pending = set()
@@ -312,7 +319,7 @@ class Gate:
         return self.server.sockets[0].getsockname()[1]
 
     def proxy_current(self):
-        return time.monotonic() - self.last_success < PROXY_LEASE
+        return time.monotonic() < max(self.last_success + PROXY_LEASE, self.probe_deadline)
 
     def permitted(self):
         return (self.ready and not self.manual and self.proxy_current()
@@ -322,6 +329,7 @@ class Gate:
     def block(self, reason, detail=''):
         changed = self.ready or reason != self.last_reason
         self.ready = False
+        self.probe_deadline = 0.0
         self.generation += 1
         self.last_reason = reason
         if self.available:
@@ -434,49 +442,6 @@ class Gate:
         if self.server:
             self.server.close()
             await self.server.wait_closed()
-
-
-async def curl_probe(port, retry=False):
-    env = dict(os.environ)
-    for key in list(env):
-        if key.lower().endswith('_proxy'):
-            env.pop(key)
-    try:
-        scoped = port == managed_mihomo.PORT
-        longer = scoped and retry
-        maximum = 8 if longer else 4
-        connect = 6 if longer else (4 if retry else 2)
-        p = await asyncio.create_subprocess_exec(
-            '/usr/bin/curl', '--disable', '--silent', '--output', '/dev/null',
-            '--write-out', '%{http_connect} %{time_appconnect} %{http_code}',
-            '--proxy', 'http://127.0.0.1:%d' % port, '--noproxy', '',
-            '--connect-timeout', str(connect), '--max-time', str(maximum), PROBE_URL,
-            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-    except OSError as e:
-        return ProxyFailure('无法启动 HTTPS 健康探测', error_kind(e))
-    try:
-        out, _ = await asyncio.wait_for(p.communicate(), maximum + 1)
-    except asyncio.TimeoutError:
-        return ProxyFailure('HTTPS 探测进程超时', f'curl 未在 {maximum + 1} 秒内结束')
-    finally:
-        if p.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                p.kill()
-            await p.wait()
-    fields = out.split()
-    if len(fields) != 3 or not (fields[0].isdigit() and fields[2].isdigit()):
-        return ProxyFailure('HTTPS 探测结果无效', f'curl_exit={p.returncode}')
-    connect, tls, status = fields
-    if p.returncode == 0 and connect == b'200' and status == b'200':
-        return None
-    detail = f'curl_exit={p.returncode} connect_http={int(connect)} target_http={int(status)}'
-    if connect != b'200':
-        return ProxyFailure('HTTPS 探测代理 CONNECT 失败', detail)
-    if re.fullmatch(rb'0(?:\.0+)?', tls):
-        if p.returncode == 28:
-            return ProxyFailure('HTTPS 探测 TLS 握手超时', detail, tls_timeout=True)
-        return ProxyFailure('HTTPS 探测 TLS 握手失败', detail)
-    return ProxyFailure('HTTPS 探测目标请求失败', detail, request_timeout=p.returncode == 28)
 
 
 def claude_binary():
@@ -606,6 +571,7 @@ class Application:
         self.vpn_result = vpn_check.failure('等待 VPN 必检')
         self.managed_epoch = None
         self.managed_session = False
+        self.health = HealthProbe()
 
     async def setup(self):
         SUPPORT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -788,11 +754,24 @@ class Application:
 
     async def probe_proxy(self, generation, retry=False):
         started = time.monotonic()
-        failure = await entry_probe()
+        route = await entry_probe()
+        failure = route if isinstance(route, ProxyFailure) else None
         if failure is None and self.probe_current(generation):
             cold = not self.gate.ready
-            failure = await curl_probe(self.gate.upstream_port, retry=retry or cold)
+            failure = await self.health.probe(self.gate.upstream_port, retry=retry or cold,
+                                              generation=(generation, route))
         self.latency = int((time.monotonic() - started) * 1000)
+        return failure
+
+    async def probe_cycle(self, generation, budget):
+        failure = await self.probe_proxy(generation)
+        if failure and failure.retryable and self.probe_current(generation):
+            action = '保持连接并重试' if self.gate.ready else '保持阻断并自动重试'
+            logger.info('%s · %s elapsed_ms=%d · %s · 本轮总预算 %.1fs',
+                        failure.reason, failure.detail, self.latency, action, budget)
+            failure = await self.probe_proxy(generation, retry=True)
+            if failure is None and self.probe_current(generation):
+                logger.info('HTTPS 探测重试成功 · elapsed_ms=%d', self.latency)
         return failure
 
     async def monitor(self):
@@ -805,41 +784,40 @@ class Application:
                 self.good = 0
                 await asyncio.sleep(0.5)
                 continue
+            if self.gate.ready and not self.gate.proxy_current():
+                self.gate.block(PROXY_EXPIRED)
+                self.good = 0
             generation = self.gate.generation
-            failure = await self.probe_proxy(generation)
+            permitted = self.gate.permitted()
+            budget = (MANAGED_PROBE_CYCLE_BUDGET if self.gate.upstream_port == managed_mihomo.PORT
+                      else PROBE_CYCLE_BUDGET)
+            # Only a check started with fresh health can finish its bounded retry.
+            # A block clears this deadline immediately; a stalled check cannot renew it.
+            if permitted:
+                self.gate.probe_deadline = time.monotonic() + budget
+            try:
+                failure = await asyncio.wait_for(self.probe_cycle(generation, budget), budget)
+            except asyncio.TimeoutError:
+                await self.health.close()
+                failure = ProxyFailure('代理健康检查整轮超时',
+                                       f'cycle_budget={budget}s', request_timeout=True)
+            finally:
+                self.gate.probe_deadline = 0.0
             if not self.probe_current(generation):
                 self.good = 0
                 continue
-            if failure and failure.retryable:
-                recovering = not self.gate.permitted()
-                action = '保持阻断并自动重试' if recovering else '保持连接并重试'
-                logger.info('%s · %s elapsed_ms=%d · %s',
-                            failure.reason, failure.detail, self.latency, action)
-                failure = await self.probe_proxy(generation, retry=True)
-                if not self.probe_current(generation):
-                    self.good = 0
-                    continue
-                if failure and failure.retryable and not recovering:
-                    logger.info('%s · %s elapsed_ms=%d · 重试超时，等待上次健康结果过期',
-                                failure.reason, failure.detail, self.latency)
-                    await asyncio.sleep(max(0, self.gate.last_success + PROXY_LEASE - time.monotonic()))
-                    if self.probe_current(generation):
-                        self.gate.block(PROXY_EXPIRED)
-                    self.good = 0
-                    await asyncio.sleep(2)
-                    continue
-                if failure is None:
-                    logger.info('HTTPS 探测重试成功 · elapsed_ms=%d', self.latency)
             if failure:
                 self.good = 0
-                self.gate.block(failure.reason + ' · 网关已阻断',
-                                f'{failure.detail} elapsed_ms={self.latency}')
-            elif self.gate.ready and not self.gate.proxy_current():
-                self.good = 0
-                self.gate.block(PROXY_EXPIRED)
+                if failure.retryable and permitted:
+                    # Preserve the last valid result only until its original expiry.
+                    await asyncio.sleep(max(0, self.gate.last_success + PROXY_LEASE - time.monotonic()))
+                    if self.probe_current(generation):
+                        self.gate.block(PROXY_EXPIRED, failure.reason + ' · ' + failure.detail)
+                else:
+                    self.gate.block(failure.reason + ' · 网关已阻断', failure.detail)
             else:
                 self.good += 1
-                if self.firewall_ok and (self.good >= 2 or self.gate.permitted()):
+                if self.firewall_ok and (self.good >= 2 or permitted):
                     self.gate.healthy()
                 elif self.good >= 2 and not self.gate.manual:
                     self.gate.last_reason = 'TUN 与代理已就绪 · 请先启用系统保护'
@@ -895,7 +873,9 @@ class Application:
                 self.good = 0
                 self.gate.block('VPN 检测已过期或未通过 · 保持阻断')
             elif self.gate.ready and not self.gate.proxy_current():
-                self.gate.block(PROXY_EXPIRED)
+                self.gate.block(PROXY_EXPIRED,
+                                f'health_age_ms={int((time.monotonic() - self.gate.last_success) * 1000)} '
+                                f'cycle_deadline={self.gate.probe_deadline:.3f}')
             emit('status', **self.snapshot())
             await asyncio.sleep(0.5)
 
@@ -966,6 +946,7 @@ class Application:
                     self.quit.set()
                     return
             except (ValueError, KeyError, OSError) as e:
+                logger.error('网关控制操作失败 · %s', e)
                 emit('error', message=str(e))
 
     async def run(self):
@@ -998,6 +979,7 @@ class Application:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self.health.close()
             if self.check_server:
                 self.check_server.close()
                 await self.check_server.wait_closed()

@@ -1,0 +1,34 @@
+{
+  "manual_block_https": {
+    "protected": {
+      "exit": 28,
+      "response": "000 000",
+      "error": "curl: (28) Proxy CONNECT aborted due to timeout"
+    },
+    "external": {
+      "exit": 28,
+      "response": "200 000",
+      "error": "curl: (28) SSL connection timeout"
+    }
+  },
+  "manual_block_http": {
+    "protected": {
+      "exit": 28,
+      "http": "000",
+      "error": "curl: (28) Operation timed out after 5004 milliseconds with 0 bytes received"
+    },
+    "external": {
+      "exit": 0,
+      "http": "200",
+      "error": ""
+    }
+  },
+  "resumed_https": [
+    {
+      "attempt": 1,
+      "exit": 0,
+      "response": "200 200",
+      "error": ""
+    }
+  ]
+}

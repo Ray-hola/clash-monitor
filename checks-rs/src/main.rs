@@ -1,4 +1,5 @@
 mod gateway;
+mod health;
 mod net;
 mod server;
 mod vpn;
@@ -25,6 +26,9 @@ async fn main() {
         i += 2;
     }
     match mode {
+        "health" => {
+            if health::run(port).await.is_err() { std::process::exit(1); }
+        }
         "serve" => server::run(port).await,
         "vpn" if port > 0 => {
             let mut bytes = Vec::new();

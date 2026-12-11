@@ -41,6 +41,12 @@ pub fn verification_client(port: u16) -> Result<Client> {
     }
     client_with_timeouts(port, 4, 8)
 }
+pub fn health_client(port: u16) -> Result<Client> {
+    if port == MANAGED_UPSTREAM {
+        return client_with_timeouts(port, 6, 8);
+    }
+    client_with_timeouts(port, 4, 4)
+}
 fn client_with_timeouts(port: u16, connect: u64, total: u64) -> Result<Client> {
     if port == 0 {
         return Err("无效网关端口".into());
