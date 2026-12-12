@@ -41,11 +41,9 @@ pub fn verification_client(port: u16) -> Result<Client> {
     }
     client_with_timeouts(port, 4, 8)
 }
+// Per-request caps in health.rs retain the shorter ordinary probe timeout.
 pub fn health_client(port: u16) -> Result<Client> {
-    if port == MANAGED_UPSTREAM {
-        return client_with_timeouts(port, 6, 8);
-    }
-    client_with_timeouts(port, 4, 4)
+    client_with_timeouts(port, 6, if port == MANAGED_UPSTREAM { 8 } else { 7 })
 }
 fn client_with_timeouts(port: u16, connect: u64, total: u64) -> Result<Client> {
     if port == 0 {
@@ -375,22 +373,17 @@ pub async fn inspect_entry() -> Result<()> {
             "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
         )
     };
-    let data = std::fs::read(file).map_err(|_| "无法读取 Clash 入口配置")?;
-    if data.len() > 2097152 {
-        return Err("Clash 配置过大".into());
-    }
-    let config: Value = serde_yaml::from_slice(&data).map_err(|_| "Clash 入口配置格式无效")?;
+    let snapshot = crate::listeners::load(&file, managed.is_some())?;
     let runtime = controller("/proxies").await?;
-    let listeners = if managed.is_some() {
-        &config
-    } else {
-        &config["listeners"]
-    };
-    if managed.is_some() {
-        validate_entry_for_port(listeners, &runtime["proxies"], MANAGED_UPSTREAM)
-    } else {
-        validate_entry(listeners, &runtime["proxies"])
+    if managed_root() != managed {
+        return Err("检测期间代理内核发生变化".into());
     }
+    if managed.is_some() {
+        validate_entry_for_port(&snapshot.entries, &runtime["proxies"], MANAGED_UPSTREAM)?;
+    } else {
+        validate_entry(&snapshot.entries, &runtime["proxies"])?;
+    }
+    snapshot.verify(&file)
 }
 pub fn saved_port() -> Result<u16> {
     let value: Value = serde_json::from_slice(

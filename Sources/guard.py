@@ -21,7 +21,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import vpn_check
+import firewall_watch
+from native_status import native
 import managed_mihomo
 from health_probe import HealthProbe, ProxyFailure, rpc_timeout
 
@@ -97,6 +100,10 @@ def validate_tun_device(device, tun, interface, route):
     if not addresses or not any(re.search(r'\binet6?\s+' + re.escape(a.split('/')[0]) + r'(?:\s|%)', interface)
                                 for a in addresses if isinstance(a, str)):
         raise ValueError('TUN 设备地址不匹配')
+    validate_tun_route(device, route)
+
+
+def validate_tun_route(device, route):
     if not re.search(r'^\s*interface:\s*' + re.escape(device) + r'\s*$', route, re.MULTILINE):
         raise ValueError('TUN 路由未生效')
 
@@ -121,19 +128,38 @@ def inspect_tun():
         device, tun = tun_configuration(configuration)
     finally:
         connection.close()
-    interface = subprocess.run(['/sbin/ifconfig', device], capture_output=True, text=True, timeout=0.3)
+    if native is not None:
+        native.check_interface(device, tun)
+    else:
+        interface = subprocess.run(['/sbin/ifconfig', device], capture_output=True, text=True, timeout=0.3)
+        if interface.returncode:
+            raise ValueError(f'无法读取 TUN 设备状态（ifconfig exit={interface.returncode}）')
     route = subprocess.run(['/sbin/route', '-n', 'get', '1.1.1.1'], capture_output=True, text=True, timeout=0.3)
-    if interface.returncode:
-        raise ValueError(f'无法读取 TUN 设备状态（ifconfig exit={interface.returncode}）')
     if route.returncode:
         raise ValueError(f'无法读取 TUN 实际路由（route exit={route.returncode}）')
-    validate_tun_device(device, tun, interface.stdout, route.stdout)
+    if native is None:
+        validate_tun_device(device, tun, interface.stdout, route.stdout)
+    else:
+        validate_tun_route(device, route.stdout)
     return device
+
+
+async def _read_tun():
+    try:
+        return await asyncio.to_thread(inspect_tun)
+    except (socket.timeout, TimeoutError, subprocess.TimeoutExpired) as error:
+        # Retry only a timed-out read. The outer deadline and independent TUN
+        # lease still apply. A disabled interface, wrong route, etc. never retry.
+        source = error.cmd[0] if isinstance(error, subprocess.TimeoutExpired) else 'Clash controller'
+        logger.info('TUN 查询超时 · source=%s · 在原 1.1 秒预算内复查一次', source)
+        device = await asyncio.to_thread(inspect_tun)
+        logger.info('TUN 复查成功 · device=%s', device)
+        return device
 
 
 async def tun_probe():
     try:
-        device = await asyncio.wait_for(asyncio.to_thread(inspect_tun), 1.1)
+        device = await asyncio.wait_for(_read_tun(), 1.1)
         reason = '应用级防火墙与 GLOBAL 代理已启用' if device == APP_SCOPE else 'TUN 已启用 · ' + device
         return True, device, reason
     except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException,
@@ -258,6 +284,13 @@ async def entry_probe():
         return ProxyFailure('Clash 专用代理路径校验失败', detail)
 
 
+class AuditPause(NamedTuple):
+    event: asyncio.Event
+    deadline: float
+    timer: asyncio.TimerHandle
+    checked: float
+
+
 class Gate:
     def __init__(self, upstream_port, require_tun=False, require_vpn=False):
         self.upstream_port = upstream_port
@@ -284,6 +317,7 @@ class Gate:
         self.vpn_checked = 0.0
         self.vpn_reason = '等待 VPN 必检'
         self.backend_current = None
+        self.audit_pause = None
 
     def tun_current(self):
         return not self.require_tun or (self.tun_ok and time.monotonic() - self.tun_checked < TUN_LEASE)
@@ -291,8 +325,22 @@ class Gate:
     def vpn_current(self):
         return not self.require_vpn or (self.vpn_ok and time.monotonic() - self.vpn_checked < vpn_check.LEASE)
 
+    def exit_unavailable(self, reason, detail=''):
+        # No old valid result, no active connections and no in-flight grace:
+        # we are already closed. Repeated unknowns need fresh transport, not
+        # a fresh subprocess. A real revocation still fences every old probe.
+        transitioned = self.ready or self.vpn_ok or self.connections or self.probe_deadline
+        self.vpn_ok = False
+        self.vpn_reason = reason
+        if transitioned:
+            self.block(reason, detail)
+        elif not self.manual and self.last_reason != reason:
+            self.last_reason = reason
+            logger.info('网关保持阻断 · %s · %s', reason, detail)
+
     def update_vpn(self, report):
-        if vpn_check.retryable(report) and self.vpn_current():
+        temporary = vpn_check.retryable(report)
+        if temporary and self.vpn_current():
             # A temporary lookup failure never refreshes the successful lease.
             remaining = max(0, vpn_check.LEASE - (time.monotonic() - self.vpn_checked))
             self.vpn_reason = f'出口查询暂时不可用 · 沿用上次验证（剩余 {remaining:.0f} 秒）'
@@ -300,8 +348,12 @@ class Gate:
                 self.last_reason = self.vpn_reason + ' · 正在重试'
             logger.info('%s · 原有效期不续期', self.vpn_reason)
             return
+        if temporary:
+            self.exit_unavailable(report.get('reason', '无法确认出口 · 保持阻断'))
+            return
         self.vpn_ok = report.get('ok') is True
-        self.vpn_checked = time.monotonic()
+        if self.vpn_ok:
+            self.vpn_checked = time.monotonic()
         self.vpn_reason = report.get('reason', 'VPN 检测无有效结果')
         if not self.vpn_ok:
             checks = report.get('checks')
@@ -330,15 +382,25 @@ class Gate:
         return time.monotonic() < max(self.last_success + PROXY_LEASE, self.probe_deadline)
 
     def permitted(self):
-        return (self.ready and not self.manual and self.proxy_current()
+        return (self.ready and not self.manual and self.audit_pause is None and self.proxy_current()
                 and self.tun_current() and self.vpn_current()
                 and (self.backend_current is None or self.backend_current()))
+
+    def end_audit_pause(self):
+        if self.audit_pause is not None:
+            pause = self.audit_pause
+            self.audit_pause = None
+            pause.timer.cancel()
+            pause.event.set()
+            if self.available and self.permitted():
+                self.available.set()
 
     def block(self, reason, detail=''):
         changed = self.ready or reason != self.last_reason
         self.ready = False
         self.probe_deadline = 0.0
         self.generation += 1
+        self.end_audit_pause()
         self.last_reason = reason
         if self.available:
             self.available.clear()
@@ -400,18 +462,23 @@ class Gate:
                 self.block('代理连接失败 · 已断开受保护应用', error_kind(e))
                 return
             self.connections.add(upstream)
+            while self.audit_pause is not None and generation == self.generation:
+                await self.audit_pause.event.wait()
             if generation != self.generation or not self.permitted():
                 return
 
             async def pump(src, dst, direction):
                 while True:
                     data = await src.read(65536)
+                    # Do not forward a byte in either direction while rechecking.
+                    while self.audit_pause is not None and generation == self.generation:
+                        await self.audit_pause.event.wait()
+                    if generation != self.generation or not self.permitted():
+                        return
                     if not data:
                         if dst.can_write_eof():
                             dst.write_eof()
                             await dst.drain()
-                        return
-                    if generation != self.generation or not self.permitted():
                         return
                     if direction == 'upload':
                         self.upload += len(data)
@@ -569,6 +636,11 @@ class Application:
         self.children = {}
         self.quit = None
         self.firewall_ok = False
+        self.audit_stamp = 0.0
+        self.audit_count = 0
+        self.audit_task = None
+        self.verify_isolation = '--verify-isolation' in sys.argv[1:]
+        self.vpn_wake = None
         self.latency = 0
         self.good = 0
         self.lock = None
@@ -577,7 +649,14 @@ class Application:
         self.panel_server = None
         self.panel_socket = None
         self.blocked_port = 0
-        self.identity = 60000 + os.getuid()
+        self.uid = os.getuid()
+        self.identity = 60000 + self.uid
+        self.executables = {
+            'claude': tuple(os.fsencode(base / 'Claude.app/Contents/MacOS/Claude') for base in
+                            (pathlib.Path('/Applications'), HOME / 'Applications', HOME / 'Downloads')),
+            'chrome': (os.fsencode(CHROME),),
+            'chromium': (os.fsencode(chromium_paths(HOME)[0]),),
+        }
         self.vpn_result = vpn_check.failure('等待 VPN 必检')
         self.managed_epoch = None
         self.managed_session = False
@@ -701,7 +780,8 @@ class Application:
             applications[target] = active
             applications[target + '_pid'] = self.children[target] if active else 0
         return dict(ready=self.gate.permitted(), manual=self.gate.manual,
-                    reason=self.gate.last_reason, firewall=self.firewall_ok,
+                    reason=('系统 ps 身份复核中 · 已暂停转发' if self.gate.audit_pause else self.gate.last_reason),
+                    firewall=self.audit_current(), audited_processes=self.audit_count,
                     tun=tun_current, tun_device=self.gate.tun_device if tun_current else '', tun_reason=tun_reason,
                     port=self.gate.server.sockets[0].getsockname()[1],
                     upstream=self.gate.upstream_port, latency=self.latency,
@@ -715,6 +795,11 @@ class Application:
         pid = self.children.get(target)
         if not pid:
             return False
+        if native is not None:
+            for path in self.executables[target]:
+                if native.alive(pid, self.uid, self.identity, path):
+                    return True
+            return False
         try:
             row = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'gid=,rgid=,stat=,comm='], text=True).strip().split(None, 3)
             if len(row) != 4 or int(row[0]) != self.identity or int(row[1]) != self.identity or 'Z' in row[2]:
@@ -726,15 +811,118 @@ class Application:
         except (OSError, ValueError, subprocess.CalledProcessError):
             return False
 
+    def audit_current(self):
+        return self.firewall_ok and 0 <= firewall_watch.now() - self.audit_stamp < firewall_watch.LEASE
+
+    def invalidate_path(self, reason, detail=''):
+        self.gate.vpn_ok = False
+        self.vpn_context = None
+        self.good = 0
+        self.gate.block(reason, detail)
+        if self.vpn_wake:
+            self.vpn_wake.set()
+
+    def audit_failed(self, reason):
+        if self.firewall_ok or self.gate.ready or self.gate.last_reason != reason:
+            self.firewall_ok = False
+            self.audit_count = 0
+            self.invalidate_path(reason)
+
+    def audit_sample(self, sample):
+        now = firewall_watch.now()
+        if self.firewall_ok and not self.audit_current():
+            self.audit_failed('防火墙或进程身份监测超时 · 保持阻断')
+        if not firewall_watch.valid(sample, now):
+            self.audit_failed('防火墙或进程身份监测已过期 · 保持阻断')
+        elif (not sample['ok'] and sample.get('recheck_ps') is True
+              and self.gate.permitted() and sample['checked'] > self.audit_stamp
+              and now - sample['checked'] < firewall_watch.RECHECK_LIMIT):
+            # Stop all forwarding immediately. The observation is not a valid
+            # heartbeat and cannot extend any lease or pause an existing timer.
+            deadline = sample['checked'] + firewall_watch.RECHECK_LIMIT
+            timer = asyncio.get_running_loop().call_later(
+                deadline - now, self.audit_failed, '系统 ps 身份复核超时 · 保持阻断')
+            self.gate.audit_pause = AuditPause(asyncio.Event(), deadline, timer, sample['checked'])
+            if self.gate.available:
+                self.gate.available.clear()
+            logger.info('系统 ps 身份复核 · 暂停转发 · %s', sample.get('reason'))
+        elif not sample['ok']:
+            self.audit_stamp = max(self.audit_stamp, sample['checked'])
+            self.audit_failed(str(sample.get('reason', '防火墙或进程身份异常')) + ' · 保持阻断')
+        elif (type(sample.get('count')) is not int or sample['count'] < 0
+              or sample['checked'] <= self.audit_stamp):
+            self.audit_failed('进程身份快照无效 · 保持阻断')
+        else:
+            pause = self.gate.audit_pause
+            if pause is not None:
+                if (now >= pause.deadline or sample['checked'] <= pause.checked
+                        or not self.gate.tun_current() or not self.gate.vpn_current()
+                        or not self.gate.proxy_current() or not self.backend_available()):
+                    self.audit_failed('系统 ps 复核期间保护失效或超时 · 保持阻断')
+                    return
+                self.gate.end_audit_pause()
+                logger.info('系统 ps 复核通过 · 防火墙与进程树正常，恢复转发')
+            self.audit_stamp = sample['checked']
+            self.audit_count = sample['count']
+            if not self.firewall_ok:
+                self.good = 0
+                self.gate.vpn_ok = False
+                self.vpn_context = None
+                self.firewall_ok = True
+                if self.vpn_wake:
+                    self.vpn_wake.set()
+                logger.info('PF 与进程树持续核验通过 · gid=%d processes=%d · 重新验证出口及 HTTPS',
+                            self.identity, self.audit_count)
+
+    async def watch_audit(self, reader, writer):
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    raise ValueError('监测通道已关闭')
+                self.audit_sample(json.loads(line))
+        except (OSError, ValueError, TypeError) as error:
+            self.audit_failed('防火墙监测中断，请重新授权 · ' + str(error)[:200])
+        finally:
+            writer.close()
+            if asyncio.current_task() is self.audit_task and self.firewall_ok and not self.gate.closed:
+                self.audit_failed('防火墙监测已停止，请重新授权')
+
     async def privileged(self, action, target=None):
+        if action != 'prepare':
+            return await self.run_helper(action, target)
+        with firewall_watch.Receiver() as receiver:
+            result = await self.run_helper(action, target, receiver.token)
+            reader, writer = await receiver.connect()
+        try:
+            first = await asyncio.wait_for(reader.readline(), 4)
+            sample = json.loads(first)
+        except BaseException:
+            writer.close()
+            raise
+        if self.audit_task:
+            self.audit_task.cancel()
+        self.audit_task = asyncio.create_task(self.watch_audit(reader, writer))
+        self.audit_sample(sample)
+        if not self.firewall_ok:
+            raise ValueError(self.gate.last_reason)
+        if result.get('isolation'):
+            logger.info('独立身份防火墙对照实测 · %s', json.dumps(result['isolation'], sort_keys=True))
+            self.verify_isolation = False
+        logger.info('系统防火墙自检通过 · checks=%d', len(result.get('checks', {})))
+        return result
+
+    async def run_helper(self, action, target=None, token=None):
         port = self.gate.server.sockets[0].getsockname()[1]
         script = pathlib.Path(__file__).with_name('firewall.py')
         args = ['/usr/bin/python3', '-I', str(script), action,
                 '--uid', str(os.getuid()), '--port', str(port), '--blocked-port', str(self.blocked_port)]
         if target:
             args += ['--target', target]
-        if action == 'prepare' and target == 'chromium':
-            args += ['--gateway-pid', str(os.getpid())]
+        if token:
+            args += ['--gateway-pid', str(os.getpid()), '--watch-token', token]
+            if self.verify_isolation:
+                args += ['--verify-isolation']
         command = ' '.join(shlex.quote(part) for part in args)
         applescript = 'do shell script ' + json.dumps(command) + ' with administrator privileges'
         emit('info', message='macOS 需要管理员授权，以安装仅作用于受保护进程的网络规则')
@@ -753,28 +941,34 @@ class Application:
                 self.gate.update_vpn(self.vpn_result)
                 self.good = 0
             raise ValueError(result.get('error', '系统防火墙自检失败'))
-        self.firewall_ok = True
         return result
 
     def probe_current(self, generation):
         return (generation == self.gate.generation and self.gate.tun_current()
-                and self.gate.vpn_current() and self.backend_current())
+                and self.gate.vpn_current() and self.backend_available())
+
+    def backend_available(self):
+        return self.gate.backend_current is None or self.gate.backend_current()
 
     def backend_current(self):
-        return (not managed_mihomo.selected() or
+        return self.audit_current() and (not managed_mihomo.selected() or
                 (self.managed_epoch is not None and managed_mihomo.generation() == self.managed_epoch))
 
     async def probe_proxy(self, generation, retry=False):
         started = time.monotonic()
         route = await entry_probe()
-        failure = route if isinstance(route, ProxyFailure) else None
-        if failure is None and self.vpn_context is not None:
+        if generation != self.gate.generation:
+            return None
+        if isinstance(route, ProxyFailure):
+            self.invalidate_path(route.reason, route.detail)
+            return route
+        failure = None
+        if self.vpn_context is not None:
             context = (self.gate.tun_device, route, self.managed_epoch)
             if context != self.vpn_context:
-                self.gate.vpn_ok = False
-                self.gate.block('代理路径或隔离环境已变化 · 等待新的出口验证')
+                self.invalidate_path('代理路径或隔离环境已变化 · 等待新的出口验证')
                 return ProxyFailure('代理路径已变化', '旧出口验证已撤销')
-        if failure is None and self.probe_current(generation):
+        if self.probe_current(generation):
             cold = not self.gate.ready
             failure = await self.health.probe(self.gate.upstream_port, retry=retry or cold,
                                               generation=(generation, route))
@@ -788,6 +982,17 @@ class Application:
             logger.info('%s · %s elapsed_ms=%d · %s · 本轮总预算 %.1fs',
                         failure.reason, failure.detail, self.latency, action, budget)
             failure = await self.probe_proxy(generation, retry=True)
+            if failure is None and self.probe_current(generation) and self.vpn_context is not None:
+                # A slow handshake may span a switch even when no VPN round is due.
+                route = await entry_probe()
+                if generation != self.gate.generation:
+                    return None
+                if isinstance(route, ProxyFailure):
+                    self.invalidate_path(route.reason, route.detail)
+                    return route
+                if self.vpn_context != (self.gate.tun_device, route, self.managed_epoch):
+                    self.invalidate_path('健康重试期间代理路径变化 · 等待重新验证')
+                    return ProxyFailure('代理路径已变化', '旧出口验证已撤销')
             if failure is None and self.probe_current(generation):
                 logger.info('HTTPS 探测重试成功 · elapsed_ms=%d', self.latency)
         return failure
@@ -798,13 +1003,13 @@ class Application:
             if self.gate.generation != last_generation:
                 self.good = 0
                 last_generation = self.gate.generation
-            if not self.gate.tun_current() or not self.gate.vpn_current():
+            if not self.backend_available() or not self.gate.tun_current() or not self.gate.vpn_current():
                 self.good = 0
                 await asyncio.sleep(0.5)
                 continue
             if self.gate.ready and not self.gate.proxy_current():
-                self.gate.block(PROXY_EXPIRED)
-                self.good = 0
+                self.invalidate_path(PROXY_EXPIRED)
+                continue
             generation = self.gate.generation
             permitted = self.gate.permitted()
             budget = (MANAGED_PROBE_CYCLE_BUDGET if self.gate.upstream_port == managed_mihomo.PORT
@@ -823,6 +1028,8 @@ class Application:
                 self.gate.probe_deadline = 0.0
             if not self.probe_current(generation):
                 self.good = 0
+                # Yield even when the path failed synchronously during a probe.
+                await asyncio.sleep(0.1)
                 continue
             if failure:
                 self.good = 0
@@ -830,42 +1037,51 @@ class Application:
                     # Preserve the last valid result only until its original expiry.
                     await asyncio.sleep(max(0, self.gate.last_success + PROXY_LEASE - time.monotonic()))
                     if self.probe_current(generation):
-                        self.gate.block(PROXY_EXPIRED, failure.reason + ' · ' + failure.detail)
+                        self.invalidate_path(PROXY_EXPIRED, failure.reason + ' · ' + failure.detail)
                 else:
-                    self.gate.block(failure.reason + ' · 网关已阻断', failure.detail)
+                    self.invalidate_path(failure.reason + ' · 网关已阻断', failure.detail)
             else:
                 self.good += 1
-                if self.firewall_ok and (self.good >= 2 or permitted):
+                if self.firewall_ok and (permitted or (self.good >= 2 and not vpn_check.retryable(self.vpn_result))):
                     self.gate.healthy()
-                elif self.good >= 2 and not self.gate.manual:
+                    if not permitted and self.gate.permitted():
+                        emit('info', message='保护检查已通过，网关转发已恢复')
+                elif not self.firewall_ok and self.good >= 2 and not self.gate.manual:
                     self.gate.last_reason = 'TUN 与代理已就绪 · 请先启用系统保护'
-            await asyncio.sleep(2)
+            # Validate recovery promptly. Never substitute an exit result for HTTPS.
+            await asyncio.sleep(2 if self.gate.ready or self.gate.manual else 0.5)
 
     async def monitor_vpn(self):
-        attempts = 0
+        self.vpn_wake = asyncio.Event()
+        attempts, previous_context = 0, None
         while True:
-            if not self.gate.tun_current():
+            self.vpn_wake.clear()
+            if not self.backend_available() or not self.gate.tun_current():
                 self.gate.vpn_ok = False
                 await asyncio.sleep(0.5)
                 continue
             generation, device = self.gate.generation, self.gate.tun_device
             route = await entry_probe()
+            if generation != self.gate.generation or not self.backend_available():
+                continue
             if isinstance(route, ProxyFailure):
-                self.gate.vpn_ok = False
-                self.gate.block(route.reason, route.detail)
+                self.invalidate_path(route.reason, route.detail)
                 self.good = 0
                 await asyncio.sleep(1)
                 continue
             context = (device, route, self.managed_epoch)
             if self.vpn_context is not None and context != self.vpn_context:
-                self.gate.vpn_ok = False
-                self.gate.block('代理路径或隔离环境已变化 · 等待新的出口验证')
+                self.invalidate_path('代理路径或隔离环境已变化 · 等待新的出口验证')
                 generation = self.gate.generation
-                self.good = attempts = 0
+                self.vpn_wake.clear()
+            if previous_context != context:
+                attempts = 0
+                previous_context = context
             self.vpn_context = context
             report = await self.vpn_probe.probe(device, self.gate.server.sockets[0].getsockname()[1],
                                                 generation=(generation, context))
-            if generation != self.gate.generation or not self.gate.tun_current() or device != self.gate.tun_device:
+            if (generation != self.gate.generation or not self.backend_available()
+                    or not self.gate.tun_current() or device != self.gate.tun_device):
                 self.good = 0
                 continue
             for detail in report.get('exit', {}).get('diagnostics', []):
@@ -881,13 +1097,13 @@ class Application:
                 continue
             # Do not accept a pooled tunnel result after a node/config change.
             current_route = await entry_probe()
-            if generation != self.gate.generation or not self.gate.tun_current() or device != self.gate.tun_device:
+            if (generation != self.gate.generation or not self.backend_available()
+                    or not self.gate.tun_current() or device != self.gate.tun_device):
                 self.good = 0
                 continue
             if isinstance(current_route, ProxyFailure) or current_route != route:
-                self.gate.vpn_ok = False
-                self.gate.block('出口检测期间代理路径失效或变化 · 等待重新验证')
-                self.good = 0
+                self.invalidate_path('出口检测期间代理路径失效或变化 · 等待重新验证',
+                                     current_route.detail if isinstance(current_route, ProxyFailure) else '')
                 continue
             self.vpn_result = report
             previous = self.gate.vpn_current()
@@ -898,18 +1114,20 @@ class Application:
                 logger.info('出口查询有界重试 · attempt=%d/%d · previous_valid=%s',
                             attempts, vpn_check.MAX_ATTEMPTS, previous)
                 if attempts >= vpn_check.MAX_ATTEMPTS:
-                    self.gate.vpn_ok = False
-                    self.gate.block('出口查询重试已用尽 · 无法确认出口，保持阻断',
-                                    '；'.join(str(item.get('detail', '')) for item in report.get('exit', {}).get('diagnostics', [])))
+                    self.gate.exit_unavailable(
+                        '出口查询重试已用尽 · 无法确认出口，保持阻断',
+                        '；'.join(str(item.get('detail', '')) for item in report.get('exit', {}).get('diagnostics', [])))
                     self.good = 0
                     attempts = 0
                 elif self.gate.vpn_current():
                     self.vpn_result = dict(report, reason=self.gate.vpn_reason)
             if not previous or not report.get('ok'):
                 self.good = 0
-            if report.get('ok'):
+            if report.get('ok') and not self.gate.ready and not self.gate.manual:
                 emit('info', message='保护检查已通过；等待代理连续两次检测')
-            await asyncio.sleep(vpn_check.INTERVAL if report.get('ok') else vpn_check.RETRY_INTERVAL)
+            delay = vpn_check.INTERVAL if report.get('ok') else vpn_check.RETRY_INTERVAL
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.vpn_wake.wait(), delay)
 
     async def monitor_tun(self):
         while True:
@@ -927,21 +1145,30 @@ class Application:
                 ok, device, reason = False, '', reason + ' · 受保护应用已断网'
             self.managed_epoch = epoch if managed and ok else None
             was_current = self.gate.tun_current()
+            changed = was_current and self.gate.tun_device != device
             self.gate.update_tun(ok, device, reason)
-            if not ok or not was_current:
+            if not ok or not was_current or changed:
                 self.good = 0
+                self.gate.vpn_ok = False
+                self.vpn_context = None
+                if changed and ok:
+                    self.gate.block('TUN 设备变化 · 重新验证出口')
+                if ok and self.vpn_wake:
+                    self.vpn_wake.set()
             await asyncio.sleep(0.5)
 
     async def status_loop(self):
         while True:
+            if self.gate.backend_current and self.firewall_ok and not self.audit_current():
+                self.audit_failed('防火墙或进程身份监测超时 · 保持阻断')
             if self.gate.ready and not self.gate.tun_current():
                 self.good = 0
-                self.gate.block('网络隔离状态检测超时 · 受保护应用已断网')
+                self.invalidate_path('网络隔离状态检测超时 · 受保护应用已断网')
             elif self.gate.ready and not self.gate.vpn_current():
                 self.good = 0
-                self.gate.block('VPN 检测已过期或未通过 · 保持阻断')
+                self.invalidate_path('VPN 检测已过期或未通过 · 保持阻断')
             elif self.gate.ready and not self.gate.proxy_current():
-                self.gate.block(PROXY_EXPIRED,
+                self.invalidate_path(PROXY_EXPIRED,
                                 f'health_age_ms={int((time.monotonic() - self.gate.last_success) * 1000)} '
                                 f'cycle_deadline={self.gate.probe_deadline:.3f}')
             emit('status', **self.snapshot())
@@ -1013,7 +1240,7 @@ class Application:
                 elif action == 'quit':
                     self.quit.set()
                     return
-            except (ValueError, KeyError, OSError) as e:
+            except (ValueError, KeyError, OSError, asyncio.TimeoutError) as e:
                 logger.error('网关控制操作失败 · %s', e)
                 emit('error', message=str(e))
 
@@ -1044,6 +1271,8 @@ class Application:
         finally:
             if self.gate:
                 await self.gate.close()
+            if self.audit_task:
+                tasks.append(self.audit_task)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

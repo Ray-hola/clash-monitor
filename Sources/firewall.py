@@ -19,6 +19,7 @@ import asyncio
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import vpn_check
+import firewall_watch
 
 
 class VPNPreflightError(RuntimeError):
@@ -372,6 +373,18 @@ class Echo(socketserver.BaseRequestHandler):
 
 
 def selftest(account, gid, anchor):
+    try:
+        grp.getgrgid(gid)
+    except KeyError:
+        pass
+    else:
+        raise ValueError('隔离测试组号已被占用')
+    in_use = subprocess.check_output(['/bin/ps', '-axo', 'gid=,rgid='], text=True, timeout=2)
+    if str(gid) in in_use.split():
+        raise ValueError('已有进程使用隔离测试组号')
+    if 'Status: Enabled' not in pf('-s', 'info'):
+        raise ValueError('自检不会改变系统 PF 启停状态')
+    anchor += '-' + str(os.getpid())
     servers = [socketserver.ThreadingTCPServer(('127.0.0.1', 0), Echo) for _ in range(2)]
     for server in servers:
         server.daemon_threads = True
@@ -379,11 +392,24 @@ def selftest(account, gid, anchor):
     port, denied = [s.server_address[1] for s in servers]
     try:
         apply_policy(gid, port, anchor)
+        baseline = firewall_watch.signature(anchor)
         live = check_filter(account, gid, port, denied, echo=True, internet=True)
+        firewall_watch.verify(anchor, baseline)
+        # No child is alive while mutating this isolated test anchor.
+        pf('-a', anchor, '-F', 'rules')
+        try:
+            firewall_watch.verify(anchor, baseline)
+        except ValueError as error:
+            if '锚点已清空' not in str(error):
+                raise
+        else:
+            raise RuntimeError('未检测到测试规则丢失')
+        apply_policy(gid, port, anchor)
+        firewall_watch.verify(anchor, baseline)
         servers[0].shutdown()
         servers[0].server_close()
         closed = check_filter(account, gid, port, denied, expect_gate=False, internet=True)
-        return dict(ok=True, live=live, gateway_closed=closed)
+        return dict(ok=True, live=live, gateway_closed=closed, anchor_loss_and_restore=True)
     finally:
         for server in servers:
             server.shutdown()
@@ -401,6 +427,8 @@ def main():
     parser.add_argument('--target', choices=['chrome', 'chromium', 'claude'])
     parser.add_argument('--status-fd', type=int)
     parser.add_argument('--gateway-pid', type=int)
+    parser.add_argument('--watch-token')
+    parser.add_argument('--verify-isolation', action='store_true')
     args = parser.parse_args()
     if os.geteuid() != 0 or not 500 <= args.uid < 2500:
         raise ValueError('需要 macOS 管理员授权及有效的本机用户')
@@ -449,10 +477,19 @@ def main():
             assert_port_available()
         try:
             apply_policy(gid, args.port, anchor)
+            baseline = firewall_watch.signature(anchor)
             checks = check_filter(account, gid, args.port, args.blocked_port)
+            firewall_watch.verify(anchor, baseline)
             result = dict(ok=True, gid=gid, checks=checks)
+            if args.action == 'prepare' and args.verify_isolation:
+                result['isolation'] = selftest(account, 62000 + args.uid,
+                                               f'com.apple/clashforclaude-selftest-{args.uid}')
+                firewall_watch.verify(anchor, baseline)
+                result['isolation']['production_unchanged'] = True
             if args.action == 'prepare' and args.target == 'chromium':
                 start_for_gateway(args.uid, args.gateway_pid)
+            if args.action == 'prepare' and args.watch_token:
+                firewall_watch.start(args.uid, args.gateway_pid, args.watch_token, baseline)
             elif args.action == 'launch':
                 result.update(launch(account, gid, args.port, args.target))
             elif args.action == 'verify':

@@ -41,7 +41,7 @@ class HealthProbe:
 
     async def probe(self, port, retry=False, generation=None):
         session = (port, generation)
-        timeout = rpc_timeout(port)
+        timeout = max(8 if retry else 0, rpc_timeout(port))
         try:
             if self.session != session or self.process is None or self.process.returncode is not None:
                 await self.close()
@@ -56,7 +56,7 @@ class HealthProbe:
                     self.process.pid, port, generation)
             process = self.process
             async def exchange():
-                process.stdin.write(b'probe\n')
+                process.stdin.write(b'retry\n' if retry else b'probe\n')
                 await process.stdin.drain()
                 return await process.stdout.readline()
             line = await asyncio.wait_for(exchange(), timeout)

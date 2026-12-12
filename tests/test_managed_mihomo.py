@@ -1,6 +1,7 @@
 import json
 import os
 import pathlib
+import select
 import socketserver
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'Sources'))
 import managed_mihomo as core
+import firewall_watch
 from guard import Application, Gate, clash_controller_path
 
 
@@ -57,6 +59,8 @@ class ProfileTests(unittest.TestCase):
         app.gate = Gate(7893)
         app.gate.backend_current = app.backend_current
         app.gate.healthy()
+        self.assertFalse(app.gate.permitted(), 'core identity alone does not prove PF integrity')
+        app.audit_sample(dict(ok=True, checked=firewall_watch.now(), count=0))
         with patch('managed_mihomo.selected', return_value=True), patch('managed_mihomo.generation', return_value='first') as generation:
             self.assertTrue(app.gate.permitted())
             generation.return_value = 'second'
@@ -75,6 +79,28 @@ class ProfileTests(unittest.TestCase):
 
 
 class BrokerTests(unittest.TestCase):
+    def test_denied_put_with_separate_headers_and_body_gets_a_response(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+            path = pathlib.Path(directory) / 'controller.sock'
+            with socketserver.ThreadingUnixStreamServer(str(path), core.Broker) as server:
+                thread = threading.Thread(target=server.handle_request, daemon=True)
+                thread.start()
+                conn = core.CoreConnection(path)
+                try:
+                    conn.putrequest('PUT', '/configs')
+                    conn.putheader('Content-Length', '2')
+                    conn.endheaders()
+                    # HTTPConnection may send the body in a later write.
+                    readable, _, _ = select.select([conn.sock], [], [], 0.05)
+                    self.assertFalse(readable, 'broker replied before reading a bounded body')
+                    conn.send(b'{}')
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 403)
+                        response.read()
+                finally:
+                    conn.close()
+                    thread.join(2)
+
     def test_allows_only_expected_reads_and_selector_members(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             path = pathlib.Path(directory) / 'controller.sock'

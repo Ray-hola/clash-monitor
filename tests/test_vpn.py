@@ -13,6 +13,23 @@ from guard import Gate, Application
 
 
 class VPNPolicyTests(unittest.TestCase):
+    def test_success_requires_matching_device_and_safe_exit(self):
+        good = exit_report('safe')
+        self.assertIs(vpn_check.validate_report(good, 'utun4'), good)
+        for changes in (dict(device='utun5'), dict(device=None), dict(retryable=True),
+                        dict(exit={}), dict(exit=dict(good['exit'], state='unsafe')),
+                        dict(exit=dict(good['exit'], ok=False)), dict(exit=dict(good['exit'], ip='')),
+                        dict(exit=dict(good['exit'], country=None))):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                vpn_check.validate_report(dict(good, **changes), 'utun4')
+
+    def test_retry_report_must_match_device_and_unconfirmed_exit(self):
+        unknown = exit_report()
+        self.assertIs(vpn_check.validate_report(unknown, 'utun4'), unknown)
+        for changes in (dict(device='utun5'), dict(exit=dict(unknown['exit'], ok=True))):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                vpn_check.validate_report(dict(unknown, **changes), 'utun4')
+
     def test_effective_app_environment_cannot_inherit_bypass_or_other_proxy(self):
         env = vpn_check.application_environment(dict(HTTP_PROXY='http://elsewhere:80', No_PrOxY='*',
                                                      NO_PROXY='*', SOME_SECRET='unrelated'), 55065)
@@ -36,8 +53,9 @@ class VPNChecksTests(unittest.IsolatedAsyncioTestCase):
         import json
 
         for key, expected in [('scope', True), ('tun', False)]:
-            result = dict(ok=True, backend='rust', checks=[dict(ok=True, key=entry) for entry in
-                         (key, 'dns', 'api_route', 'exit', 'proxy')])
+            result = exit_report('safe')
+            result['device'] = 'app-only'
+            result['checks'][0]['key'] = key
             process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(json.dumps(result).encode(), b'')))
             with patch('vpn_check.asyncio.create_subprocess_exec', return_value=process) as spawn:
                 report = await vpn_check.bounded_check('app-only', 55065)
@@ -96,10 +114,11 @@ class VPNChecksTests(unittest.IsolatedAsyncioTestCase):
 
 def exit_report(state='unavailable'):
     safe = state == 'safe'
-    return dict(ok=safe, backend='rust', retryable=state == 'unavailable', reason='exit ' + state,
+    return dict(ok=safe, backend='rust', device='utun4', retryable=state == 'unavailable', reason='exit ' + state,
                 checks=[dict(key=key, ok=safe if key == 'exit' else True, title=key, detail=state)
                         for key in ('tun', 'dns', 'api_route', 'exit', 'proxy')],
-                exit=dict(state=state, diagnostics=[dict(source='fixture', kind='timeout', detail='request timeout')]))
+                exit=dict(state=state, ok=safe, ip='1.1.1.1' if safe else '', country='US' if safe else '',
+                          diagnostics=[dict(source='fixture', kind='verified_response' if safe else 'timeout')]))
 
 
 class ExitRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -153,6 +172,22 @@ class ExitRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.gate.update_vpn(exit_report('unsafe'))
         self.assertFalse(self.gate.permitted())
         self.assertEqual(await asyncio.wait_for(self.reader.read(1), 1), b'')
+
+    async def test_repeated_unknown_while_offline_does_not_churn_workers(self):
+        self.gate.exit_unavailable('first loss')
+        self.assertEqual(await asyncio.wait_for(self.reader.read(1), 1), b'')
+        while self.gate.connections:
+            await asyncio.sleep(.01)
+        generation = self.gate.generation
+        checked = self.gate.vpn_checked
+        for _ in range(4):
+            self.gate.update_vpn(exit_report())
+            self.gate.exit_unavailable('retry exhausted')
+            self.assertFalse(self.gate.permitted())
+            self.assertEqual(self.gate.generation, generation)
+            self.assertEqual(self.gate.vpn_checked, checked)
+        self.gate.update_vpn(exit_report('unsafe'))
+        self.assertGreater(self.gate.generation, generation)
 
     async def test_unknown_at_startup_never_opens_gate(self):
         gate = Gate(7893, require_vpn=True)
@@ -253,6 +288,27 @@ class ExitRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VPNPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_conflicting_exit_cannot_reuse_success_in_either_rpc_mode(self):
+        import json
+        report = exit_report('safe')
+        report['exit'] = dict(ok=False, state='unsafe', reason='fixture-private-detail')
+        line = json.dumps(report).encode()
+        script = 'import sys; sys.stdin.readline(); print(' + repr(line.decode()) + ',flush=True)'
+        worker = vpn_check.VPNProbe((sys.executable, '-u', '-c', script))
+        try:
+            pooled = await worker.probe('utun4', 55065)
+            self.assertIsNone(worker.process)
+        finally:
+            await worker.close()
+        process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(line, b'')))
+        with patch('vpn_check.asyncio.create_subprocess_exec', return_value=process):
+            preflight = await vpn_check.bounded_check('utun4', 55065)
+        for result in (pooled, preflight):
+            self.assertFalse(result['ok'])
+            self.assertFalse(vpn_check.retryable(result))
+            self.assertIn('出口明细', result['reason'])
+            self.assertNotIn('fixture-private-detail', result['reason'])
+
     async def test_native_rpc_process_is_reused_then_reaped_on_path_change(self):
         import json
         script = 'import sys,json; [print(' + repr(json.dumps(exit_report('safe'))) + ',flush=True) for line in sys.stdin]'

@@ -80,6 +80,13 @@ async fn fetch(client: Client, source: String, url: String) -> Value {
             let mut result = unavailable("出口查询 HTTP 状态不符合要求");
             result["kind"] = json!("http_status");
             result["http"] = json!(status);
+            if status == 429 {
+                if let Some(delay) = response.headers().get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok()) {
+                    result["retry_after"] = json!(delay.min(900));
+                }
+            }
             return result;
         }
         let mut body = Vec::new();
@@ -115,12 +122,17 @@ async fn fetch(client: Client, source: String, url: String) -> Value {
     result
 }
 
-async fn query_sources(client: &Client, sources: &[(&str, &str)]) -> Value {
+async fn scheduled(client: &Client, sources: &[(&str, &str)], cooldowns: &Value) -> Value {
     let mut tasks = JoinSet::new();
-    for (source, url) in sources {
+    let mut diagnostics = Vec::new();
+    for &(source, url) in sources {
+        if let Some(delay) = cooldowns[source].as_u64().filter(|d| (1..=900).contains(d)) {
+            diagnostics.push(json!({"source":source,"kind":"rate_limited_skip","elapsed_ms":0,
+                "detail":format!("HTTP 429 退避中，剩余 {delay} 秒，本轮没有验证结果")}));
+            continue;
+        }
         tasks.spawn(fetch(client.clone(), source.to_string(), url.to_string()));
     }
-    let mut diagnostics = Vec::new();
     let mut safe = None;
     while let Some(result) = tasks.join_next().await {
         let value = match result {
@@ -128,7 +140,7 @@ async fn query_sources(client: &Client, sources: &[(&str, &str)]) -> Value {
             Err(_) => unavailable("出口查询任务异常结束"),
         };
         diagnostics.push(json!({"source":value["source"],"kind":value["kind"],
-            "http":value["http"],"elapsed_ms":value["elapsed_ms"],"detail":value["reason"],"cause":value["cause"]}));
+            "http":value["http"],"retry_after":value["retry_after"],"elapsed_ms":value["elapsed_ms"],"detail":value["reason"],"cause":value["cause"]}));
         if value["state"] == "unsafe" {
             tasks.abort_all();
             let mut value = value;
@@ -142,7 +154,14 @@ async fn query_sources(client: &Client, sources: &[(&str, &str)]) -> Value {
     result
 }
 
-pub async fn query(client: &Client) -> Value { query_sources(client, &SOURCES).await }
+pub async fn query(client: &Client, cooldowns: &Value) -> Value {
+    scheduled(client, &SOURCES, cooldowns).await
+}
+
+#[cfg(test)]
+async fn query_sources(client: &Client, sources: &[(&str, &str)]) -> Value {
+    scheduled(client, sources, &Value::Null).await
+}
 
 #[cfg(test)]
 mod tests {
@@ -212,7 +231,7 @@ mod tests {
                     assert!(socket.read_line(&mut line).await.unwrap() > 0);
                     if line == "\r\n" { break; }
                 }
-                socket.get_mut().write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                socket.get_mut().write_all(format!("HTTP/1.1 {status} Test\r\nRetry-After: 180\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             }
         });
         let client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
@@ -221,8 +240,15 @@ mod tests {
         let limited = query_sources(&client, &sources).await;
         assert_eq!(limited["state"], "unavailable");
         assert_eq!(limited["diagnostics"][0]["http"], 429);
+        assert_eq!(limited["diagnostics"][0]["retry_after"], 180);
+        let none = scheduled(&client, &sources, &json!({"Mullvad":180})).await;
+        assert_eq!(none["state"], "unavailable");
+        assert_eq!(none["diagnostics"][0]["kind"], "rate_limited_skip");
         assert_eq!(query_sources(&client, &sources).await["diagnostics"][0]["kind"], "invalid_response");
-        assert_eq!(query_sources(&client, &sources).await["state"], "unsafe");
+        let partial = scheduled(&client, &[("IPinfo", url.as_str()), sources[0]],
+                                &json!({"IPinfo":60})).await;
+        assert_eq!(partial["state"], "unsafe");
+        assert_eq!(partial["diagnostics"][0]["kind"], "rate_limited_skip");
         server.await.unwrap();
     }
 }
