@@ -19,6 +19,28 @@ macOS 本地网关，统一保护从控制台启动的 Claude Desktop 与 Clash 
 
 仅通过本控制台启动、继承专用身份的进程受保护。已运行的普通窗口无法补加身份，控制台会拒绝复用它们；已有受保护进程可以重新识别并继续使用。
 
+## 性能与稳定性（0.5.16）
+
+构建 26 进一步校验 VPN 报告。只有报告中的网络设备与当前设备一致、五项必检通过且出口明细确认安全时，网关才接受成功结果。摘要与出口明细矛盾、设备不匹配时立即阻断并记录原因。内置 Mihomo 控制接口在拒绝请求时会先读完长度合规的请求体，避免客户端在写入途中断开。
+
+Claude 的 disclaimer 辅助程序执行系统 `/bin/ps` 时，快照可能出现一次有效 UID 为 0 的记录。只有启动时间、真实用户、专用组、完整路径及两级父进程均核实，且没有其他异常或下级进程时，网关才会暂停双向转发并监听进程退出通知。等待通知最多占用首轮采样起的 120 毫秒，整轮限 200 毫秒，复查防火墙、进程树和现有健康有效期全部通过才复用连接。超时、身份无法核实、重复异常或明确的保护失败仍阻断并关闭连接。
+
+安装包通过 macOS 原生接口读取进程身份、父子关系、启动时间、网卡状态和地址，保留实际路由检查。TUN 查询遇到单次读超时时，最多在原 1.1 秒内复查一次。明确失败不重试，2 秒有效期不延长。出口暂时不可用且网关已经关闭时，保留检测进程，重试仍重建网络连接。
+
+Rust 检测组件只复用未发生变化的监听字段，配置写入、替换、移除和访问异常都会触发重新读取或拒绝。每次仍读取实时代理图并验证所有路径。详情见[性能基准和验证范围](docs/PERFORMANCE-0.5.16.md)。
+
+## 持续防护与自动恢复（0.5.13）
+
+[本机验证记录和适用范围](docs/CONTINUOUS-PROTECTION.md)
+
+授权自检通过后，随网关运行的只读管理员助手每 0.75 秒核验 PF 启用状态、顶层规则、专用锚点和受保护进程树的真实与有效 UID / GID。只比较经过自检的规则，监测期间不改系统代理、路由、其他应用或 PF 规则。控制台显示最近核验的进程数。网关结束后监测助手退出，无需常驻系统服务。
+
+明确异常或监测通道断开时，网关立即停止转发并关闭受保护连接。超过 2.5 秒没有有效样本时，数据转发也会拒绝放行。采样恢复后，仍须重新验证出口并连续两次通过 HTTPS。监测助手退出时需重新授权。规则被删除时可点击「启用系统保护」重新安装。手动断网仍需手动解除。
+
+监测按专用组和父子关系识别进程，使用启动时间区分复用的 PID，并跟踪已观察到的孤儿进程。只读取身份与亲缘信息，不记录命令参数。轮询无法保证发现采样间隔内的短命进程，也无法代替被人为关闭的内核过滤层。网关断流只能控制通过它的流量。ICMP、系统服务代发和控制台以外启动的应用不在全覆盖承诺内。
+
+IPinfo 等来源返回 HTTP 429 后，按来源独立退避 60、120、240、480、900 秒。数字形式的 Retry-After 可延长等待，最长 900 秒。验证成功的来源解除退避。跳过的来源不给出成功证据，其余来源仍并发实查。任何明确不安全结果优先，全部不可用仍执行原有的有界重试及阻断。路径变更后立即唤醒出口检查，并丢弃旧路径的在途结果。
+
 ## 可选的 Clash Chromium 原型
 
 双击 `~/Applications/Clash Chromium.app`，控制台会等待系统防火墙、专用代理路径和出口必检通过，再用固定的本地网关端口和专用进程组启动随附的 Chromium。它使用 `~/Library/Application Support/ClashChromium/Profile` 保存自己的浏览器资料。通过控制台或 Claude Gateway 启动的 Claude、通过控制台启动的 Clash Chrome 也使用此网关。手动断网作用于该组的受保护应用。
@@ -106,7 +128,7 @@ Dock 原有 Claude 项已原位指向 `~/Applications/Claude Gateway.app`，显�
 
 网关固定转发到既有的 7893 专用 mixed listener。只读检查该 listener 固定指向代理组，运行中该组所有路径均为代理节点，不含 DIRECT、未知路径或循环；检查失败保持阻断。不读取、输出节点密码，也不写 Clash 配置。
 
-0.5.11 使用常驻 Rust 进程经专用入口请求 Claude robots.txt，复用经过系统信任库验证的 TLS 连接，要求 HTTP 200 并完整读取有大小上限的响应。每次探测与重试仍重新验证当前代理路径。普通入口的单次请求上限为 4 秒，整轮预算由两次路径检查、两次原生进程响应上限与调度余量共同计算，为 15 秒；内置 Mihomo 保留单次 8 秒请求上限，整轮预算为 23 秒。
+0.5.13 使用常驻 Rust 进程经专用入口请求 Claude robots.txt，复用经过系统信任库验证的 TLS 连接，要求 HTTP 200 并完整读取有大小上限的响应。每次探测与重试仍重新验证当前代理路径。普通入口常规请求最多 4 秒，超时后用新连接重试一次，最多 7 秒。整轮仍限 15 秒，含路径核验。内置 Mihomo 保留单次 8 秒和整轮 23 秒上限。离线恢复时用新连接复检，两次成功间隔缩短到 0.5 秒。
 
 空闲健康结果仍有效 9 秒。只有在健康状态下已开始的这一轮检查，可以使用有上限的在途等待窗口，避免重试被旧计时器打断；检查失败或卡死不能续期。TUN、代理路径、VPN 必检明确失败及手动断网会立即取消等待窗口并阻断；0.5.12 对单独的出口查询暂时不可用按上面的有界规则处理。恢复联网仍要求连续两次新检测成功，手动断网仍需手动解除。实现、边界与测量记录见 [健康检查与恢复验证](docs/HEALTH-RECOVERY.md)。
 
@@ -121,13 +143,15 @@ Dock 原有 Claude 项已原位指向 `~/Applications/Claude Gateway.app`，显�
 ## 构建与验证
 
 ```sh
-SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" MACOSX_DEPLOYMENT_TARGET=13.0 cargo test --locked --manifest-path checks-rs/Cargo.toml
+export SDKROOT="$(bash scripts/macos-sdk.sh)" MACOSX_DEPLOYMENT_TARGET=13.0
 cargo fetch --locked --manifest-path checks-rs/Cargo.toml
 bash build.sh
+cargo test --release --offline --locked --manifest-path checks-rs/Cargo.toml
 /usr/bin/python3 -m unittest discover -s tests -v
 node tests/test_checks_frontend.cjs
-bash install.sh
 ```
+
+需要更新本机应用时，执行 `bash install.sh`。上面的构建与回归命令不会替换正在运行的应用。
 
 检测后端使用 Rust，原生界面使用 SwiftUI / WebKit，网关与 PF 启动器保留 Python 3 / Ruby YAML 实现；当前构建目标为 Apple Silicon，SDK 默认优先使用已验证的 macOS 26.5，未安装时从 Xcode Command Line Tools 自动选择，也可通过 SDKROOT 指定与本机编译器匹配的版本。首次构建需要 Rust / Cargo、Xcode Command Line Tools、Python 3 与 Ruby，并需先运行 cargo fetch 下载依赖；build.sh 使用本地依赖缓存离线构建。安装前备份旧 App，不自动关闭用户应用或更换浏览器入口。
 
@@ -140,7 +164,10 @@ bash install.sh
 | Sources/ConsoleView.swift | 控制台三个页签和持久保留的检测区域 |
 | Sources/ChecksApp.swift | 内嵌检测视图及受限 WebKit 桥接 |
 | Sources/guard.py | 本地网关、只读检测及启动编排 |
-| Sources/firewall.py | 单次提权、局部 PF、自检及降权启动 |
+| Sources/firewall.py | 局部 PF、自检及降权启动 |
+| Sources/status.c、Sources/native_status.py | 读取 Darwin 进程身份和接口地址 |
+| checks-rs/src/listeners.rs | 监听配置复用和文件变化检测 |
+| Sources/firewall_watch.py | 会话内只读 PF 与进程身份监测、私有通信通道 |
 | tests/test_guard.py | 网关断网、恢复、竞态及路径验证 |
 | ~/Library/Application Support/ClashForClaude/applications.log | 应用启动日志 |
 | ~/Library/Application Support/ClashForClaude/gateway.log | 网关阻断、失败阶段、错误码和重试结果，日志自动轮转 |

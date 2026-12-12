@@ -1,7 +1,7 @@
 use crate::net;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const TARGET: &str = "https://claude.ai/robots.txt";
@@ -11,10 +11,15 @@ fn network_error(error: reqwest::Error) -> Value {
         "status":0,"detail":format!("{error:?}").chars().take(600).collect::<String>()})
 }
 
+#[cfg(test)]
 async fn check(client: &Client, url: &str) -> Value {
+    send(client.get(url)).await
+}
+
+async fn send(request: reqwest::RequestBuilder) -> Value {
     let start = Instant::now();
     let result = async {
-        let mut response = client.get(url).send().await.map_err(network_error)?;
+        let mut response = request.send().await.map_err(network_error)?;
         let status = response.status().as_u16();
         if status != 200 {
             return Ok(json!({"ok":false,"kind":"http_status","status":status}));
@@ -33,12 +38,17 @@ async fn check(client: &Client, url: &str) -> Value {
     report
 }
 
+async fn probe(client: &Client, url: &str, port: u16, retry: bool) -> Value {
+    let seconds = if port == net::MANAGED_UPSTREAM { 8 } else if retry { 7 } else { 4 };
+    send(client.get(url).timeout(Duration::from_secs(seconds))).await
+}
+
 pub async fn run(port: u16) -> net::Result<()> {
     if !matches!(port, net::UPSTREAM | net::MANAGED_UPSTREAM) {
         return Err("健康检测仅允许固定专用代理入口".into());
     }
     // Reuse the native TLS connection pool. No redirects or environment proxies.
-    let client = net::health_client(port)?;
+    let mut client = net::health_client(port)?;
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     loop {
@@ -46,8 +56,18 @@ pub async fn run(port: u16) -> net::Result<()> {
         let count = (&mut reader).take(32).read_until(b'\n', &mut command).await
             .map_err(|_| "读取健康检查指令失败")?;
         if count == 0 { return Ok(()); }
-        if command != b"probe\n" { return Err("无效健康检查指令".into()); }
-        let mut report = check(&client, TARGET).await.to_string();
+        let retry = match command.as_slice() {
+            b"probe\n" => false,
+            b"retry\n" => true,
+            _ => return Err("无效健康检查指令".into()),
+        };
+        let result = probe(&client, TARGET, port, retry).await;
+        // A cold-start and a timeout retry both get the longer deadline. Drop
+        // only a failed pool, so the second confirmation can reuse trusted TLS.
+        if result["kind"] == "timeout" {
+            client = net::health_client(port)?;
+        }
+        let mut report = result.to_string();
         report.push('\n');
         output.write_all(report.as_bytes()).await.map_err(|_| "健康检查控制台已关闭")?;
         output.flush().await.map_err(|_| "健康检查控制台已关闭")?;
@@ -57,7 +77,6 @@ pub async fn run(port: u16) -> net::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -183,8 +202,8 @@ mod tests {
         let trusted = Client::builder().no_proxy()
             .add_root_certificate(reqwest::Certificate::from_pem(&cert).unwrap())
             .timeout(Duration::from_secs(3)).build().unwrap();
-        for _ in 0..3 {
-            let report = check(&trusted, &url).await;
+        for retry in [true, true, false] {
+            let report = probe(&trusted, &url, net::UPSTREAM, retry).await;
             assert_eq!(report["ok"], true, "{report}");
         }
         server.join().unwrap();

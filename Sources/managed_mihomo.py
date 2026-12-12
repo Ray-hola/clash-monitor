@@ -2,6 +2,7 @@
 """Run the bundled Mihomo under a gateway-owned lease and a narrow control socket."""
 import contextlib
 import fcntl
+from functools import lru_cache
 import hashlib
 import http.client
 import http.server
@@ -36,8 +37,14 @@ GROUP_FIELDS = {'name', 'type', 'proxies', 'url', 'interval', 'tolerance', 'lazy
 MAX_JSON = 2 * 1024 * 1024
 
 
+@lru_cache(maxsize=8)
+def _runtime_path(uid):
+    # Cache only the path object. Existence, ownership and generation remain live.
+    return pathlib.Path('/var/run') / f'clash-chromium-{uid}'
+
+
 def runtime(uid=None):
-    return pathlib.Path('/var/run') / f'clash-chromium-{os.getuid() if uid is None else uid}'
+    return _runtime_path(os.getuid() if uid is None else uid)
 
 
 def selected():
@@ -211,10 +218,17 @@ class Broker(http.server.BaseHTTPRequestHandler):
         match = re.fullmatch(r'/proxies/([^/?#]+)', self.path)
         try:
             length = int(self.headers.get('Content-Length', 0))
-            if not match or not 0 < length <= 4096:
+            if not 0 < length <= 4096 or self.headers.get('Transfer-Encoding') is not None:
                 return self.send_error(403)
+            # Clients may split headers and body across writes. Drain only a
+            # small, bounded request before closing with the denial response.
+            body = self.rfile.read(length)
+            if not match:
+                return self.send_error(403)
+            if len(body) != length:
+                return self.send_error(400)
             group = urllib.parse.unquote(match[1])
-            value = json.loads(self.rfile.read(length))
+            value = json.loads(body)
             if set(value) != {'name'} or value['name'] not in self.server.selectors.get(group, []):
                 return self.send_error(403)
         except (ValueError, TypeError, KeyError):

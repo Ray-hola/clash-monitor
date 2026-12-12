@@ -157,7 +157,7 @@ fn item(key: &str, title: &str, ok: bool, detail: String) -> Value {
 pub fn routes_ok(default: &str, low: &str, high: &str, device: &str) -> bool {
     !default.is_empty() && low == device && high == device
 }
-async fn check_inner(port: u16, expected: Option<&str>, env: &Value, client: &reqwest::Client) -> Value {
+async fn check_inner(port: u16, expected: Option<&str>, env: &Value, client: &reqwest::Client, cooldowns: &Value) -> Value {
     let start = Instant::now();
     if !net::gateway_port_allowed(port) || !proxy_ok(env, port) {
         return failure("应用代理配置或网关端口校验失败");
@@ -172,7 +172,7 @@ async fn check_inner(port: u16, expected: Option<&str>, env: &Value, client: &re
     if let Err(reason) = net::inspect_entry().await {
         return failure(&reason);
     }
-    let (mut checks, exit) = combined_checks(local_checks(&device), client).await;
+    let (mut checks, exit) = combined_checks(local_checks(&device), client, cooldowns).await;
     if exit["state"] == "unsafe" {
         return report(vec![item("exit", "境外公网出口", false, exit_detail(&exit))], exit, &device, start);
     }
@@ -319,7 +319,7 @@ fn public_dns_answer(body: &str) -> bool {
         })
 }
 
-async fn scoped_check(port: u16, env: &Value, client: &reqwest::Client) -> Value {
+async fn scoped_check(port: u16, env: &Value, client: &reqwest::Client, cooldowns: &Value) -> Value {
     let start = Instant::now();
     if !net::gateway_port_allowed(port) || !proxy_ok(env, port) {
         return failure("应用代理配置或网关端口校验失败");
@@ -330,7 +330,7 @@ async fn scoped_check(port: u16, env: &Value, client: &reqwest::Client) -> Value
     if let Err(reason) = net::inspect_entry().await {
         return failure(&reason);
     }
-    let (network_checks, exit) = combined_checks(scoped_network(client), client).await;
+    let (network_checks, exit) = combined_checks(scoped_network(client), client, cooldowns).await;
     if exit["state"] == "unsafe" {
         return report(vec![item("exit", "境外公网出口", false, exit_detail(&exit))], exit, net::APP_SCOPE, start);
     }
@@ -366,10 +366,10 @@ async fn scoped_check(port: u16, env: &Value, client: &reqwest::Client) -> Value
     report(checks, exit, net::APP_SCOPE, start)
 }
 // Stop waiting as soon as explicit unsafe evidence or a failed local check arrives.
-async fn combined_checks<F>(local: F, client: &reqwest::Client) -> (Vec<Value>, Value)
+async fn combined_checks<F>(local: F, client: &reqwest::Client, cooldowns: &Value) -> (Vec<Value>, Value)
 where F: std::future::Future<Output=Vec<Value>> {
     tokio::pin!(local);
-    let exit = crate::exit::query(client);
+    let exit = crate::exit::query(client, cooldowns);
     tokio::pin!(exit);
     tokio::select! {
         checks = &mut local => {
@@ -399,10 +399,10 @@ fn exit_detail(exit: &Value) -> String {
     }
 }
 
-async fn check_with_client(port: u16, expected: Option<&str>, env: &Value, client: &reqwest::Client) -> Value {
+async fn check_with_client(port: u16, expected: Option<&str>, env: &Value, client: &reqwest::Client, cooldowns: &Value) -> Value {
     let task = async {
-        if expected == Some(net::APP_SCOPE) { scoped_check(port, env, client).await }
-        else { check_inner(port, expected, env, client).await }
+        if expected == Some(net::APP_SCOPE) { scoped_check(port, env, client, cooldowns).await }
+        else { check_inner(port, expected, env, client, cooldowns).await }
     };
     match timeout(Duration::from_secs(12), task).await {
         Ok(report) => report,
@@ -413,7 +413,7 @@ async fn check_with_client(port: u16, expected: Option<&str>, env: &Value, clien
 pub async fn check(port: u16, expected: Option<&str>, env: &Value) -> Value {
     let upstream = if expected == Some(net::APP_SCOPE) { net::MANAGED_UPSTREAM } else { net::UPSTREAM };
     match net::verification_client(upstream) {
-        Ok(client) => check_with_client(port, expected, env, &client).await,
+        Ok(client) => check_with_client(port, expected, env, &client, &Value::Null).await,
         Err(reason) => failure(&reason),
     }
 }
@@ -422,7 +422,7 @@ pub async fn run(port: u16, expected: Option<&str>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     if !net::gateway_port_allowed(port) || expected.is_none() { return Err("无效检测入口".into()); }
     let upstream = if expected == Some(net::APP_SCOPE) { net::MANAGED_UPSTREAM } else { net::UPSTREAM };
-    let client = net::verification_client(upstream)?;
+    let mut client = net::verification_client(upstream)?;
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     loop {
@@ -431,7 +431,11 @@ pub async fn run(port: u16, expected: Option<&str>) -> Result<()> {
         if count == 0 { return Ok(()); }
         if bytes.len() > 8192 || !bytes.ends_with(b"\n") { return Err("检测指令过长或不完整".into()); }
         let input: Value = serde_json::from_slice(&bytes).map_err(|_| "检测指令无效")?;
-        let report = check_with_client(port, expected, &input["proxy_env"], &client).await;
+        if input["retry_exit"] == true {
+            // Retry with fresh sockets. Keep DNS and route check timeouts unchanged.
+            client = net::verification_client(upstream)?;
+        }
+        let report = check_with_client(port, expected, &input["proxy_env"], &client, &input["exit_cooldowns"]).await;
         output.write_all(format!("{report}\n").as_bytes()).await.map_err(|_| "检测输出已关闭")?;
         output.flush().await.map_err(|_| "检测输出已关闭")?;
     }

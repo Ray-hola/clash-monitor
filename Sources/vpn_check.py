@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -52,30 +53,73 @@ def retryable(report):
             and all(type(item.get('ok')) is bool for item in checks)
             and all(item['ok'] is (item['key'] != 'exit') for item in checks)
             and isinstance(report.get('exit'), dict)
+            and report['exit'].get('ok') is False
             and report['exit'].get('state') == 'unavailable')
+
+
+class ReportError(ValueError):
+    """Only fixed local descriptions are safe to include in the gateway log."""
 
 
 def validate_report(report, device, returncode=0):
     if not isinstance(report, dict) or report.get('backend') != 'rust' or type(report.get('ok')) is not bool:
-        raise ValueError('检测协议无效')
+        raise ReportError('检测协议无效')
     checks = report.get('checks', [])
     if not isinstance(checks, list) or not all(isinstance(item, dict) for item in checks):
-        raise ValueError('必检结果无效')
+        raise ReportError('必检结果无效')
     expected = {'scope' if device == 'app-only' else 'tun', 'dns', 'api_route', 'exit', 'proxy'}
     if report['ok'] or report.get('retryable') is True:
+        if report.get('device') != device:
+            raise ReportError('必检结果与当前网络设备不一致')
         if len(checks) != 5 or {entry.get('key') for entry in checks} != expected:
-            raise ValueError('五项必检结果不完整')
-        if report['ok'] and (returncode != 0 or not all(entry.get('ok') is True for entry in checks)):
-            raise ValueError('五项必检未全部通过')
-        if not report['ok'] and not retryable(report):
-            raise ValueError('暂时失败分类无效')
+            raise ReportError('五项必检结果不完整')
+        if report['ok']:
+            if (returncode != 0 or report.get('retryable') is not False
+                    or not all(entry.get('ok') is True for entry in checks)):
+                raise ReportError('五项必检未全部通过或重试标记冲突')
+            evidence = report.get('exit')
+            if (not isinstance(evidence, dict) or evidence.get('state') != 'safe'
+                    or evidence.get('ok') is not True
+                    or not all(isinstance(evidence.get(k), str) and evidence[k].strip()
+                               for k in ('ip', 'country'))):
+                raise ReportError('出口明细缺失或与必检通过结果冲突')
+        elif not retryable(report):
+            raise ReportError('暂时失败分类无效')
     return report
+
+
+class ExitBackoff:
+    # Lives in the gateway, not in a connection pool discarded on path changes.
+    def __init__(self):
+        self.limited = {}
+
+    def schedule(self):
+        now = time.monotonic()
+        return {name: math.ceil(until - now) for name, (_, until) in self.limited.items()
+                if until > now}
+
+    def observe(self, report):
+        for item in report.get('exit', {}).get('diagnostics', []):
+            name = item.get('source')
+            if name not in ('Mullvad', 'Cloudflare (Claude)', 'IPinfo'):
+                continue
+            if item.get('kind') == 'http_status' and item.get('http') == 429:
+                strikes = min(5, self.limited.get(name, (0, 0))[0] + 1)
+                hint = item.get('retry_after')
+                delay = min(900, max(60 * 2 ** (strikes - 1), hint if type(hint) is int else 0))
+                self.limited[name] = strikes, time.monotonic() + delay
+                logging.getLogger('cfc.gateway').info(
+                    '出口来源限流 · source=%s http=429 backoff=%ds strike=%d', name, delay, strikes)
+            elif item.get('kind') == 'verified_response':
+                self.limited.pop(name, None)
 
 
 class VPNProbe:
     """One native client pool per protection/path generation; serialized RPC only."""
     def __init__(self, executable=None):
         self.executable = executable
+        self.backoff = ExitBackoff()
+        self.retry_session = None
         self.process = None
         self.session = None
 
@@ -95,11 +139,13 @@ class VPNProbe:
             return failure('无法确认应用网络隔离或专用代理入口')
         try:
             effective = application_environment(os.environ, port) if env is None else env
-            payload = json.dumps(dict(proxy_env={k: v for k, v in effective.items()
-                                                if k.lower().endswith('_proxy')})).encode() + b'\n'
+            session = (device, port, generation)
+            payload = json.dumps(dict(exit_cooldowns=self.backoff.schedule(),
+                                      retry_exit=(self.retry_session == session),
+                                      proxy_env={k: v for k, v in effective.items()
+                                                 if k.lower().endswith('_proxy')})).encode() + b'\n'
             if len(payload) > 8192:
                 raise ValueError('代理配置过大')
-            session = (device, port, generation)
             if self.session != session or self.process is None or self.process.returncode is not None:
                 await self.close()
                 executable = self.executable or (str(backend_path()),)
@@ -118,10 +164,16 @@ class VPNProbe:
             line = await asyncio.wait_for(exchange(), RPC_TIMEOUT)
             if len(line) > 262144:
                 raise ValueError('检测输出过大')
-            return validate_report(json.loads(line), device)
+            report = validate_report(json.loads(line), device)
+            self.retry_session = session if retryable(report) else None
+            self.backoff.observe(report)
+            return report
         except asyncio.CancelledError:
             await self.close()
             raise
+        except ReportError as error:
+            await self.close()
+            return failure(f'{error}，保持阻断')
         except (OSError, ValueError, TypeError, KeyError, AttributeError, asyncio.TimeoutError) as error:
             await self.close()
             return failure('出口检测组件或本地必检不可确认，保持阻断（%s）' % type(error).__name__)
@@ -147,6 +199,8 @@ async def bounded_check(device, gateway_port, upstream_port=7893, env=None):
             raise ValueError('检测输出过大')
         report = json.loads(output)
         return validate_report(report, device, process.returncode)
+    except ReportError as error:
+        return failure(f'{error}，保持阻断')
     except (OSError, ValueError, TypeError, KeyError, AttributeError, asyncio.TimeoutError):
         return failure('Rust 检测组件不可用、超时或结果无效，保持阻断')
     finally:

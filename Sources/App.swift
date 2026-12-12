@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-struct VPNCheckRow: Identifiable {
+struct VPNCheckRow: Identifiable, Equatable {
     let id: String
     let title: String
     let ok: Bool
@@ -12,6 +12,7 @@ struct VPNCheckRow: Identifiable {
     @Published var ready = false
     @Published var manual = false
     @Published var firewall = false
+    @Published var auditedProcesses = 0
     @Published var tun = false
     @Published var tunDevice = ""
     @Published var tunReason = "等待确认 Clash TUN 状态"
@@ -67,7 +68,7 @@ struct VPNCheckRow: Identifiable {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-u", script]
+        p.arguments = ["-u", script] + (CommandLine.arguments.contains("--verify-isolation") ? ["--verify-isolation"] : [])
         p.standardInput = input
         p.standardOutput = output
         p.standardError = FileHandle.nullDevice
@@ -86,8 +87,16 @@ struct VPNCheckRow: Identifiable {
                 }
             }
         }
-        do { try p.run(); process = p }
+        do {
+            try p.run()
+            process = p
+            if CommandLine.arguments.contains("--authorize") { send("authorize") }
+        }
         catch { reason = error.localizedDescription; fatal = true }
+    }
+
+    private func update<T: Equatable>(_ key: ReferenceWritableKeyPath<GuardModel, T>, _ value: T) {
+        if self[keyPath: key] != value { self[keyPath: key] = value }
     }
 
     private func consume(_ data: Data) {
@@ -98,40 +107,42 @@ struct VPNCheckRow: Identifiable {
             guard let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             switch d["event"] as? String {
             case "status":
-                ready = d["ready"] as? Bool ?? false
-                manual = d["manual"] as? Bool ?? false
-                firewall = d["firewall"] as? Bool ?? false
-                tun = d["tun"] as? Bool ?? false
-                tunDevice = d["tun_device"] as? String ?? ""
-                tunReason = d["tun_reason"] as? String ?? "无法确认 Clash TUN 状态"
-                managed = d["managed"] as? Bool ?? false
-                if firewall && (!chromiumInstalled || managed) { authorizing = false }
-                reason = d["reason"] as? String ?? "等待状态"
-                claude = d["claude"] as? Bool ?? false
-                chrome = d["chrome"] as? Bool ?? false
-                chromium = d["chromium"] as? Bool ?? false
+                update(\.ready, d["ready"] as? Bool ?? false)
+                update(\.manual, d["manual"] as? Bool ?? false)
+                update(\.firewall, d["firewall"] as? Bool ?? false)
+                update(\.auditedProcesses, d["audited_processes"] as? Int ?? 0)
+                update(\.tun, d["tun"] as? Bool ?? false)
+                update(\.tunDevice, d["tun_device"] as? String ?? "")
+                update(\.tunReason, d["tun_reason"] as? String ?? "无法确认 Clash TUN 状态")
+                update(\.managed, d["managed"] as? Bool ?? false)
+                if authorizing && firewall && (!chromiumInstalled || managed) { authorizing = false }
+                update(\.reason, d["reason"] as? String ?? "等待状态")
+                update(\.claude, d["claude"] as? Bool ?? false)
+                update(\.chrome, d["chrome"] as? Bool ?? false)
+                update(\.chromium, d["chromium"] as? Bool ?? false)
                 claudePID = Int32(d["claude_pid"] as? Int ?? 0)
                 chromePID = Int32(d["chrome_pid"] as? Int ?? 0)
                 chromiumPID = Int32(d["chromium_pid"] as? Int ?? 0)
-                upstream = d["upstream"] as? Int ?? 7893
-                latency = d["latency"] as? Int ?? 0
-                connections = d["connections"] as? Int ?? 0
-                upload = d["upload"] as? Int ?? 0
-                download = d["download"] as? Int ?? 0
-                port = d["port"] as? Int ?? 0
-                vpnReady = d["vpn"] as? Bool ?? false
+                update(\.upstream, d["upstream"] as? Int ?? 7893)
+                update(\.latency, d["latency"] as? Int ?? 0)
+                update(\.connections, d["connections"] as? Int ?? 0)
+                update(\.upload, d["upload"] as? Int ?? 0)
+                update(\.download, d["download"] as? Int ?? 0)
+                update(\.port, d["port"] as? Int ?? 0)
+                update(\.vpnReady, d["vpn"] as? Bool ?? false)
                 if let report = d["vpn_result"] as? [String: Any] {
-                    vpnReason = report["reason"] as? String ?? "等待 VPN 必检"
-                    vpnChecks = (report["checks"] as? [[String: Any]] ?? []).map {
+                    update(\.vpnReason, report["reason"] as? String ?? "等待 VPN 必检")
+                    let rows = (report["checks"] as? [[String: Any]] ?? []).map {
                         VPNCheckRow(id: $0["key"] as? String ?? UUID().uuidString,
                             title: $0["title"] as? String ?? "检测项", ok: $0["ok"] as? Bool ?? false,
                             detail: $0["detail"] as? String ?? "")
                     }
+                    update(\.vpnChecks, rows)
                 }
                 checks.updateGateway(d)
                 processPendingLaunch()
             case "error", "info":
-                message = d["message"] as? String ?? ""
+                update(\.message, d["message"] as? String ?? "")
                 if d["event"] as? String == "error" { authorizing = false; pendingTarget = nil }
             case "fatal":
                 reason = d["message"] as? String ?? "网关启动失败"
@@ -222,6 +233,10 @@ struct Dashboard: View {
                             .font(.system(size: 14, weight: .semibold)).foregroundStyle(stateColor)
                         Text(guardModel.reason).font(.system(size: 12)).foregroundStyle(ConsoleTheme.muted)
                             .fixedSize(horizontal: false, vertical: true)
+                        if guardModel.firewall {
+                            Text("防火墙规则正常 · 持续核验 \(guardModel.auditedProcesses) 个受保护进程")
+                                .font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted)
+                        }
                     }
                     Spacer(minLength: 0)
                     if !guardModel.firewall && !guardModel.fatal {
