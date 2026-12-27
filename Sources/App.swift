@@ -114,7 +114,7 @@ struct TrafficWindow {
     @Published var monitorTimes = CheckTimes()
     @Published var interval = 24 {
         didSet {
-            UserDefaults.standard.set(interval, forKey: "ReleaseCheckHours")
+            preferences.set(interval, forKey: "ReleaseCheckHours")
             send("update-interval", target: String(interval))
         }
     }
@@ -178,11 +178,23 @@ struct TrafficWindow {
         return FileManager.default.isExecutableFile(atPath: path.path)
     }
     @Published var selectedPage: ConsolePage = .protection
+    @Published var setup = SetupState()
+    private let preferences: UserDefaults
+    private var checkingRuntime = false
+    private var quitting = false
     let checks = ChecksModel()
     var showConsole: (() -> Void)?
 
-    init() {
-        if let hours = UserDefaults.standard.object(forKey: "ReleaseCheckHours") as? Int,
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        // Migrate existing installations without interrupting an already configured launch.
+        if preferences.object(forKey: "SetupAcknowledged") == nil {
+            let record = NSHomeDirectory() + "/Library/Application Support/ClashForClaude/gateway.json"
+            preferences.set(FileManager.default.fileExists(atPath: record), forKey: "SetupAcknowledged")
+        }
+        setup.deferred = preferences.bool(forKey: "SetupAcknowledged")
+        setup.basic = preferences.bool(forKey: "SetupBasicOnly")
+        if let hours = preferences.object(forKey: "ReleaseCheckHours") as? Int,
            [0, 6, 24, 168].contains(hours) { interval = hours }
         checks.showProtection = { [weak self] in self?.selectedPage = .protection }
         if let i = CommandLine.arguments.firstIndex(of: "--launch"), CommandLine.arguments.count > i + 1 {
@@ -192,13 +204,61 @@ struct TrafficWindow {
     }
 
     func start() {
-        guard process == nil else { return }
+        guard process == nil, !checkingRuntime, !quitting, !fatal else { return }
+        checkingRuntime = true
+        setup.checking = true
+        Task {
+            let available = await Task.detached(priority: .userInitiated) { SetupState.runtimeAvailable() }.value
+            checkingRuntime = false
+            guard !quitting else { return }
+            setup.runtime = available
+            setup.checking = false
+            if available {
+                startBackend()
+            } else {
+                reason = "未找到可用的系统 Python 3.9+，请检查命令行工具"
+                showSetupIfNeeded()
+            }
+        }
+    }
+
+    private func showSetupIfNeeded() {
+        guard !setup.shown && !setup.deferred else { return }
+        setup.shown = true
+        if pendingTarget == nil && selectedPage == .protection { selectedPage = .setup }
+    }
+
+    private func rememberSetup() {
+        guard !setup.deferred else { return }
+        setup.deferred = true
+        preferences.set(true, forKey: "SetupAcknowledged")
+    }
+
+    func finishSetup() {
+        rememberSetup()
+        selectedPage = .protection
+    }
+
+    func selectBasic(_ basic: Bool) {
+        guard !requiresSanta && !setup.activeEnrollment else { return }
+        setup.basic = basic
+        preferences.set(basic, forKey: "SetupBasicOnly")
+    }
+
+    func refreshSetup() {
+        guard !quitting, !fatal, !setup.checking, !authorizing else { return }
+        guard process?.isRunning == true else { start(); return }
+        setup.checking = true
+        send("setup")
+    }
+
+    private func startBackend() {
         guard let script = Bundle.main.path(forResource: "guard", ofType: "py") else {
             reason = "安装不完整：缺少网关程序"; fatal = true; return
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-u", script] + (CommandLine.arguments.contains("--verify-isolation") ? ["--verify-isolation"] : [])
+        p.arguments = ["-B", "-u", script] + (CommandLine.arguments.contains("--verify-isolation") ? ["--verify-isolation"] : [])
         p.standardInput = input
         p.standardOutput = output
         p.standardError = FileHandle.nullDevice
@@ -213,6 +273,7 @@ struct TrafficWindow {
                 self.ready = false
                 if !self.fatal { self.reason = "网关已关闭 · 受保护应用保持断网" }
                 self.fatal = true
+                self.setup.checking = false
                 self.authorizing = false
                 self.monitoring = MonitoringState()
                 self.desktopUpdate = DesktopUpdateState()
@@ -224,11 +285,16 @@ struct TrafficWindow {
             try p.run()
             process = p
             send("update-interval", target: String(interval))
+            refreshSetup()
+            // Fresh installs may enroll Santa and prepare PF with one administrator prompt.
+            // Existing and explicit launches retain their original automatic self-check.
             if CommandLine.arguments.contains("--enable-santa") { send("santa") }
             else if CommandLine.arguments.contains("--authorize") ||
-                        (UserDefaults.standard.object(forKey: "AutoProtectOnLaunch") as? Bool ?? true) {
+                        ((setup.deferred || pendingTarget != nil) &&
+                         (preferences.object(forKey: "AutoProtectOnLaunch") as? Bool ?? true)) {
                 send("authorize", target: pendingTarget == "chromium" ? pendingTarget : nil)
             }
+            showSetupIfNeeded()
         }
         catch { reason = error.localizedDescription; fatal = true }
     }
@@ -244,6 +310,14 @@ struct TrafficWindow {
             buffer.removeSubrange(...end)
             guard let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             switch d["event"] as? String {
+            case "setup":
+                setup.report = (d["report"] as? [String: Any]).flatMap { report in
+                    guard let data = try? JSONSerialization.data(withJSONObject: report) else { return nil }
+                    return try? JSONDecoder().decode(SetupReport.self, from: data)
+                }
+                setup.failed = setup.report == nil
+                setup.checking = false
+                setup.lastChecked = Date()
             case "status":
                 update(\.monitoring, MonitoringState(d["monitoring"] as? [String: Any]))
                 update(\.ready, d["ready"] as? Bool ?? false)
@@ -254,6 +328,7 @@ struct TrafficWindow {
                 update(\.santaOK, santa?["ok"] as? Bool ?? false)
                 update(\.santaEnabled, santa?["enabled"] as? Bool ?? false)
                 update(\.santaDetail, santa?["detail"] as? String ?? "尚未接入 Santa")
+                if santaEnabled && setup.activeEnrollment { setup.activeEnrollment = false }
                 let review = d["claude_updates"] as? [String: Any]
                 update(\.updateDetail, review?["detail"] as? String ?? "")
                 update(\.updateOK, review?["ok"] as? Bool ?? false)
@@ -298,13 +373,23 @@ struct TrafficWindow {
                 processPendingLaunch()
             case "error", "info":
                 update(\.message, d["message"] as? String ?? "")
-                if d["authorized"] as? Bool == true { authorizing = false }
-                if d["event"] as? String == "error" { authorizing = false; pendingTarget = nil }
+                if d["authorized"] as? Bool == true {
+                    authorizing = false
+                    setup.activeEnrollment = false
+                    if selectedPage == .setup { refreshSetup() }
+                }
+                if d["event"] as? String == "error" {
+                    if authorizing { setup.authorizationError = message }
+                    setup.activeEnrollment = false
+                    authorizing = false
+                    pendingTarget = nil
+                }
             case "fatal":
                 reason = d["message"] as? String ?? "网关启动失败"
                 fatal = true; ready = false; authorizing = false
             default: break
             }
+            if !setup.deferred && setupComplete { rememberSetup() }
         }
     }
 
@@ -330,7 +415,7 @@ struct TrafficWindow {
     }
 
     private func processPendingLaunch() {
-        guard let target = pendingTarget, !fatal else { return }
+        guard let target = pendingTarget, process?.isRunning == true, !fatal else { return }
         if target == "code" {
             guard !authorizing else { return }
             if !firewall || (chromiumInstalled && !managed) {
@@ -399,6 +484,8 @@ struct TrafficWindow {
         guard process?.isRunning == true else { return }
         if action == "authorize" || action == "santa" {
             guard !authorizing else { return }
+            setup.authorizationError = ""
+            setup.activeEnrollment = action == "santa"
             authorizing = true
         }
         var command = ["action": action]
@@ -406,7 +493,12 @@ struct TrafficWindow {
         guard var data = try? JSONSerialization.data(withJSONObject: command) else { return }
         data.append(10)
         do { try input.fileHandleForWriting.write(contentsOf: data) }
-        catch { ready = false; authorizing = false; message = "无法连接网关，受保护应用保持断网" }
+        catch {
+            ready = false; authorizing = false
+            setup.activeEnrollment = false
+            setup.checking = false
+            message = "无法连接网关，受保护应用保持断网"
+        }
     }
 
     func openFullChecks() {
@@ -422,6 +514,7 @@ struct TrafficWindow {
     }
 
     func shutdown() {
+        quitting = true
         checks.stop()
         send("quit")
         // Pipe EOF also closes the gate. Sandboxed applications cannot fall back to direct.

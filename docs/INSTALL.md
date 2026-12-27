@@ -13,14 +13,17 @@
 
 1. 从 [GitHub Releases](https://github.com/Ray-hola/clash-monitor/releases) 下载同一版本的 ZIP 和 `SHA256SUMS.txt`，放在同一空目录中。在该目录运行 `shasum -a 256 -c SHA256SUMS.txt`，核对文件名和 OK 结果。
 2. 解压，把文件夹中的三个应用一起复制到**当前用户**的 `~/Applications/`。在 Finder 按 ⇧⌘G 输入这个路径。保留应用名称，两个辅助入口会按此路径找主程序。升级已有版本时请先保存工作，选择方便中断连接的时间退出旧网关，再整体替换。手动复制不会自动备份，旧版请先另存。
-3. 打开 **Clash Monitor**。管理员验证仅在 macOS 系统窗口进行。等待「概览」中的防火墙、TUN、代理和 VPN 必检通过。从控制台打开目标应用。已在外部启动的进程不能就地接管。
-4. **Claude Gateway** 是受保护的桌面启动入口，**Clash Monitor Checks** 打开诊断页。Claude Code 可从概览的「在终端启动」使用。如需命令行入口，可在确认没有同名文件后运行下列命令。已有命令请保留。
+3. 打开 **Clash Monitor**。首次打开主程序时跟随「设置向导」完成配置。管理员验证仅在 macOS 系统窗口进行。等待防火墙、TUN、代理和 VPN 必检通过。从控制台打开目标应用。已在外部启动的进程不能就地接管。
+4. **Claude Gateway** 是受保护的桌面启动入口，**Clash Monitor Checks** 打开诊断页。Claude Code 可从概览的「在终端启动」使用。标准安装会在安全且没有同名命令时自动创建 `~/.local/bin/claude-guard`。已有文件、不同目标的链接、重定向目录和其他人可写的目录均会保留。无需修改终端配置。
 
-```sh
-mkdir -p "$HOME/.local/bin"
-ln -s "$HOME/Applications/Clash Monitor.app/Contents/Resources/Claude Code.command" "$HOME/.local/bin/claude-guard"
-"$HOME/.local/bin/claude-guard" --version
-```
+## 设置向导
+
+在左侧栏底部可以随时打开向导。已通过的项目默认折叠，返回窗口会自动复查。向导会记住已完成的设置和「稍后设置」选择。已有网关记录的用户升级后仍按原有启动偏好自检。每次启动都需要新的运行检查，macOS 仍可能要求管理员验证。
+
+- **系统与代理**。向导检查命令行工具、三个应用的配套版本、检测组件、Clash 控制服务、TUN 和专用代理路径。缺少入口时可以复制配置示例，替换组名后合并到现有配置。向导不会改写订阅、系统路由或其他应用的代理设置。
+- **启动保护**。需要完整保护时，请按下方步骤安装并授权 Santa。服务就绪后，点「接入并启用保护」可一起申请接入和防火墙自检。已通过的授权步骤会收起。扩展已开启但服务未响应时，向导会建议复查完全磁盘访问权限和服务状态，无法直接读取系统权限开关。
+- **仅使用基础网关**。未接入 Santa 且没有受管桌面版的新用户可选择这项。向导记住选择，之后可在同一位置点「配置 Santa 启动保护」。已接入的保护不会因此降级。
+- **重新检测**。只更新检测结果。取消管理员验证后可以手动重试。手动断网后需要主动选择「恢复并检测」，复查不会解除断网。
 
 ## 是否需要 Santa
 
@@ -35,7 +38,7 @@ ln -s "$HOME/Applications/Clash Monitor.app/Contents/Resources/Claude Code.comma
 
 ### 接入步骤
 
-1. 在「启动保护」打开 [Santa 官方发布页](https://github.com/northpolesec/santa/releases/latest)。使用官方安装包，按其说明安装。开发机验证版本为 2026.10，未逐版验证其他版本。
+1. 在「设置向导」或「启动保护」打开 [Santa 官方发布页](https://github.com/northpolesec/santa/releases/latest)。使用官方安装包，按其说明安装。开发机验证版本为 2026.10，未逐版验证其他版本。
 2. 在「系统设置 → 通用 → 登录项与扩展 → 端点安全扩展」启用 Santa，再到「隐私与安全性 → 完全磁盘访问权限」允许 **Santa Endpoint Security Extension**。无需为本项目额外启用 Santa 网络过滤。权限说明见 [Santa 官方文档](https://northpole.dev/deployment/profile-tcc/)。
 3. 保持本机 Monitor 模式。在 Clash Monitor 的「启动保护」点「接入 Santa」，确认规则核验通过。已有集中管理或冲突策略时请联系管理员，不要清空策略。
 

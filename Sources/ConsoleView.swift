@@ -7,6 +7,7 @@ enum ConsolePage: String, CaseIterable, Identifiable {
     case updates = "软件更新"
     case claude = "Claude 检测"
     case coffee = "网络连通"
+    case setup = "设置向导"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -15,6 +16,7 @@ enum ConsolePage: String, CaseIterable, Identifiable {
         case .updates: return "arrow.triangle.2.circlepath"
         case .claude: return "waveform.path.ecg"
         case .coffee: return "network"
+        case .setup: return "checklist"
         }
     }
     var isCheck: Bool { self == .claude || self == .coffee }
@@ -116,6 +118,7 @@ struct ConsoleView: View {
             NavItem(item: .claude, model: model)
             NavItem(item: .coffee, model: model)
             Spacer()
+            NavItem(item: .setup, model: model)
             Button { showLogs() } label: {
                 Label("查看日志", systemImage: "doc.text.magnifyingglass")
                     .font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading)
@@ -145,7 +148,7 @@ struct ConsoleView: View {
                 Label("代理", systemImage: "arrow.triangle.swap").labelStyle(.titleAndIcon)
             }.help("查看代理路径与断网控制")
                 .popover(isPresented: $proxy, arrowEdge: .bottom) { ProxyDetails(model: model) }
-            GatewayButton(model: model)
+            if page != .setup || (model.firewall && !model.manual) { GatewayButton(model: model) }
         }.controlSize(.large).frame(maxWidth: ConsoleLayout.contentWidth)
             .padding(.horizontal, ConsoleLayout.gutter).padding(.top, 19).padding(.bottom, 12)
     }
@@ -160,6 +163,7 @@ struct ConsoleView: View {
                     if page == .protection { Dashboard(model: model) }
                     if page == .enforcement { Enforcement(model: model) }
                     if page == .updates { UpdatesPane(model: model) }
+                    if page == .setup { SetupPage(model: model) }
                     if openedChecks {
                         ChecksPane(model: model.checks, pages: pages)
                             .opacity(page.isCheck ? 1 : 0).allowsHitTesting(page.isCheck).accessibilityHidden(!page.isCheck)
@@ -563,7 +567,7 @@ private struct UpdatesPane: View {
                         Spacer()
                         if model.updateBusy { ProgressView().controlSize(.small) }
                         if !model.santaEnabled {
-                            Button("设置启动保护") { model.selectedPage = .enforcement }.controlSize(.large)
+                            Button("设置启动保护") { model.selectedPage = .setup }.controlSize(.large)
                         } else {
                             Button("立即检查") { model.send("check-updates") }
                                 .controlSize(.large).disabled(!model.canCheck || model.updateBusy)
@@ -758,5 +762,164 @@ private struct Enforcement: View {
     }
     private func settings(_ label: String, _ pane: String) -> some View {
         Button(label) { if let url = URL(string: "x-apple.systempreferences:" + pane) { NSWorkspace.shared.open(url) } }
+    }
+}
+
+private struct SetupPage: View {
+    @ObservedObject var model: GuardModel
+    @Environment(\.colorScheme) private var scheme
+    @State private var expanded = false
+    @State private var aid = ""
+    private let vergeID = "io.github.clash-verge-rev.clash-verge-rev"
+    private var verge: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: vergeID) }
+    private var busy: Bool { model.authorizing || model.setup.activeEnrollment }
+    private var canChoose: Bool {
+        model.setup.report != nil && !model.requiresSanta && !model.santaOK && !busy
+    }
+
+    var body: some View {
+        let items = model.setupItems
+        let complete = model.setupComplete
+        ScrollView {
+            VStack(alignment: .leading, spacing: 27) {
+                HStack(spacing: 15) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 58, height: 58)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(complete ? "设置完成" : items.pending.isEmpty ? "正在检查运行环境" :
+                                "还有 \(items.pending.count) 项待处理")
+                            .font(.system(size: 21, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                        Text(complete ? (model.santaOK ? "网关和 Claude 启动保护均已就绪。" : "基础网关已就绪。请从受保护入口启动应用。") :
+                                "返回窗口后自动复查。已通过的项目会收起。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if model.setup.checking { ProgressView().controlSize(.small) }
+                    Button("重新检测") { aid = ""; model.refreshSetup() }
+                        .disabled(busy || model.setup.checking || model.fatal)
+                }
+                if !items.passed.isEmpty {
+                    DisclosureGroup(isExpanded: $expanded) {
+                        Text(items.passed.joined(separator: "    ·    "))
+                            .font(.callout).foregroundStyle(.secondary).lineSpacing(6)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+                    } label: {
+                        Indicator(label: "\(items.passed.count) 项已通过", ok: true)
+                    }
+                }
+                ForEach(items.pending) { item in
+                    HStack(alignment: .top, spacing: 13) {
+                        Image(systemName: item.id == "vpn" || item.id == "audit" ? "clock" : "circle.dotted")
+                            .font(.system(size: 17, weight: .medium)).foregroundStyle(Ink.accent(scheme))
+                            .frame(width: 22, height: 24)
+                        VStack(alignment: .leading, spacing: 5) {
+                            SectionTitle(item.title)
+                            Text(item.detail).foregroundStyle(.secondary).font(.system(size: 13))
+                                .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 6)
+                        if let action = item.action {
+                            control(action).fixedSize().disabled(busy)
+                        }
+                    }
+                }
+                if !model.setup.authorizationError.isEmpty && !complete {
+                    Text(model.setup.authorizationError).font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                if !aid.isEmpty { Text(aid).font(.callout).textSelection(.enabled) }
+                if canChoose {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button(model.setup.basic ? "配置 Santa 启动保护" : "仅使用基础网关") {
+                            model.selectBasic(!model.setup.basic)
+                            if model.setup.basic && !model.firewall { model.send("authorize") }
+                        }.buttonStyle(.plain).foregroundStyle(Ink.accent(scheme))
+                        Text("基础模式仅保护从专用入口启动的进程，外部直启和内置更新检查需要 Santa。")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack {
+                    if let checked = model.setup.lastChecked {
+                        Text("上次检查 " + checked.formatted(date: .omitted, time: .standard))
+                            .foregroundStyle(.secondary).font(.callout).monospacedDigit()
+                    }
+                    Spacer()
+                    if complete {
+                        Button("进入概览") { model.finishSetup() }.buttonStyle(.borderedProminent)
+                    } else {
+                        Button("稍后设置") { model.finishSetup() }
+                    }
+                }
+            }.pageMargins()
+        }
+        .onAppear {
+            if model.setup.lastChecked.map({ Date().timeIntervalSince($0) > 2 }) ?? true {
+                model.refreshSetup()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshSetup()
+        }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+                guard NSApp.isActive, model.setup.runtime == true else { continue }
+                if model.setupItems.pending.contains(where: {
+                    ["controller", "config", "listener", "route", "extension", "service", "santa", "ruby"].contains($0.id)
+                }) { model.refreshSetup() }
+            }
+        }
+    }
+
+    @ViewBuilder private func control(_ action: SetupItem.Action) -> some View {
+        switch action {
+        case .tools:
+            Button("安装命令行工具") {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+                p.arguments = ["--install"]
+                do { try p.run(); aid = "完成系统安装后，请返回这里重新检测。" }
+                catch { aid = "无法打开系统安装程序，请检查 Xcode 命令行工具。" }
+            }
+        case .download:
+            Link("下载官方 Santa ↗", destination: URL(string: "https://github.com/northpolesec/santa/releases/latest")!)
+        case .openVerge:
+            if let url = verge {
+                Button("打开 Clash Verge") { NSWorkspace.shared.open(url) }
+            } else {
+                Link("获取 Clash Verge ↗", destination: URL(string: "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest")!)
+            }
+        case .sample:
+            Button("复制配置示例") {
+                let sample = """
+                listeners:
+                  - name: clash-monitor
+                    type: mixed
+                    listen: 127.0.0.1
+                    port: 7893
+                    proxy: "替换为纯代理组名"
+                """
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(sample, forType: .string)
+                aid = "已复制。请在 Clash Verge 中合并到已有的 listeners，避免重复添加端口。"
+            }
+        case .endpoint:
+            settings("端点安全扩展", "com.apple.LoginItems-Settings.extension?ExtensionPointIdentifier=com.apple.system_extension.endpoint_security")
+        case .access:
+            settings("完全磁盘访问", "com.apple.preference.security?Privacy_AllFiles")
+        case .enroll:
+            Button(model.firewall ? "接入并核验" : "接入并启用保护") { model.send("santa") }
+                .buttonStyle(.borderedProminent)
+        case .authorize:
+            Button("启用系统保护") { model.send("authorize") }.buttonStyle(.borderedProminent)
+        case .resume:
+            Button("恢复并检测") { model.send("resume") }
+        case .guide:
+            Link("安装说明 ↗", destination: URL(string: "https://github.com/Ray-hola/clash-monitor/blob/main/docs/INSTALL.md")!)
+        }
+    }
+
+    private func settings(_ title: String, _ path: String) -> some View {
+        Button(title) { if let url = URL(string: "x-apple.systempreferences:" + path) { NSWorkspace.shared.open(url) } }
     }
 }

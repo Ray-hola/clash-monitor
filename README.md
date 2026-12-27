@@ -21,6 +21,8 @@ macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Cl
 
 ## 使用
 
+0.5.35 起，首次打开主程序会进入「设置向导」。它会检查运行环境、配套应用、实际代理路径、Santa 和系统保护，自动补齐缺失的 `claude-guard` 快捷入口。已通过的项目会收起，切回窗口时自动复查。已经使用网关的用户升级后保留原启动设置，可从侧栏底部打开向导。详见[首次设置和授权范围](docs/INSTALL.md#设置向导)。
+
 打开 `~/Applications/Clash Monitor.app`，默认自动开始自检。若 macOS 请求管理员授权，在系统弹窗中完成验证。等待实际 TUN、代理和 VPN 五项必检全部通过。首次接管通过普通入口打开、尚未受保护的应用时，保存工作并退出该应用，再从「保护并启动」进入。已受保护的 Claude / Clash Chrome 不需要为恢复联网而退出。普通 Chrome 使用其他资料目录，不受这些进程规则影响。
 
 只有从保护入口启动并继承专用身份的进程受保护。已运行的普通窗口无法补加身份，控制台会拒绝复用它们。已有受保护的桌面应用可以重新识别并继续使用。
@@ -291,6 +293,7 @@ cargo fetch --locked --manifest-path checks-rs/Cargo.toml
 bash build.sh
 cargo test --release --offline --locked --manifest-path checks-rs/Cargo.toml
 /usr/bin/python3 -m unittest discover -s tests -v
+/usr/bin/python3 -IB tests/run_setup_flow.py
 node tests/test_checks_frontend.cjs
 ```
 
@@ -306,7 +309,8 @@ node tests/test_checks_frontend.cjs
 | --- | --- |
 | Sources/App.swift | 原生窗口及菜单栏 |
 | checks-rs/src/ | Rust 五项必检、HTTPS 检测和结果持久化 |
-| Sources/ConsoleView.swift | 控制台三个页签和持久保留的检测区域 |
+| Sources/ConsoleView.swift | 控制台各页面和持久保留的检测区域 |
+| Sources/Setup.swift、Sources/setup_checks.py | 首次设置、依赖与权限诊断、快捷入口检查 |
 | Sources/ChecksApp.swift | 内嵌检测视图及受限 WebKit 桥接 |
 | Sources/guard.py | 本地网关、只读检测及启动编排 |
 | Sources/firewall.py | 局部 PF、自检及降权启动 |

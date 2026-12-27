@@ -21,11 +21,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Framewor
   -install_name @rpath/CMStatus.dylib Sources/status.c -o "$APP/Contents/Frameworks/CMStatus.dylib"
 /usr/bin/codesign --force --sign - "$APP/Contents/Frameworks/CMStatus.dylib"
 /usr/bin/xcrun swiftc -sdk "$SDK" -parse-as-library -O -target arm64-apple-macosx13.0 \
-  Sources/App.swift Sources/ChecksApp.swift Sources/ConsoleView.swift -o "$APP/Contents/MacOS/ClashForClaude" -framework SwiftUI -framework AppKit -framework WebKit
+  Sources/App.swift Sources/Setup.swift Sources/ChecksApp.swift Sources/ConsoleView.swift -o "$APP/Contents/MacOS/ClashForClaude" -framework SwiftUI -framework AppKit -framework WebKit
 cp checks-rs/target/release/cfc-checks "$APP/Contents/MacOS/cfc-checks"
 /usr/bin/codesign --force --sign - "$APP/Contents/MacOS/cfc-checks"
 ditto Sources/ChecksWeb "$APP/Contents/Resources/ChecksWeb"
-cp Sources/guard.py Sources/leak_monitor.py Sources/desktop_update.py Sources/update_checks.py "$APP/Contents/Resources/"
+cp Sources/guard.py Sources/setup_checks.py Sources/leak_monitor.py Sources/desktop_update.py Sources/update_checks.py "$APP/Contents/Resources/"
 cp Sources/native_status.py Sources/firewall.py Sources/firewall_watch.py Sources/vpn_check.py Sources/managed_mihomo.py Sources/health_probe.py "$APP/Contents/Resources/"
 cp Sources/santa_policy.py Sources/claude_updates.py Sources/claude_published.py Sources/claude_runtime.py Sources/claude_cli.py Sources/claude_binding.py "Sources/Claude Code.command" Sources/proxy_panel.py "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/proxy_panel.py" "$APP/Contents/Resources/Claude Code.command"
@@ -38,7 +38,7 @@ p=pathlib.Path(sys.argv[1])/'Contents/Info.plist'
 with p.open('wb') as f:
     plistlib.dump(dict(CFBundleName='Clash Monitor', CFBundleDisplayName='Clash Monitor',
         CFBundleIdentifier='local.clashforclaude.app', CFBundleExecutable='ClashForClaude',
-        CFBundlePackageType='APPL', CFBundleShortVersionString='0.5.34', CFBundleVersion='44', CFBundleIconFile='AppIcon',
+        CFBundlePackageType='APPL', CFBundleShortVersionString='0.5.35', CFBundleVersion='45', CFBundleIconFile='AppIcon',
         CFBundleURLTypes=[dict(CFBundleURLName='local.clashforclaude.launch', CFBundleURLSchemes=['clashforclaude'])],
         LSMinimumSystemVersion='13.0', NSHighResolutionCapable=True,
         NSPrincipalClass='NSApplication'), f)
@@ -68,7 +68,7 @@ else:
 with (app/'Contents/Info.plist').open('wb') as f:
     plistlib.dump(dict(CFBundleName='Claude Gateway', CFBundleDisplayName='Claude · 受保护入口',
         CFBundleIdentifier='local.clashforclaude.claude-entry',CFBundleExecutable='ClaudeGateway',
-        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.34',CFBundleVersion='44',
+        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.35',CFBundleVersion='45',
         CFBundleIconFile=icon,LSUIElement=True,LSMinimumSystemVersion='13.0',NSHighResolutionCapable=True),f)
 PY
 /usr/bin/codesign --force --sign - "$DOCK_APP"
@@ -87,7 +87,7 @@ p=pathlib.Path(sys.argv[1])/'Contents/Info.plist'
 with p.open('wb') as f:
     plistlib.dump(dict(CFBundleName='Clash Monitor Checks',CFBundleDisplayName='Clash Monitor · 完整检测',
         CFBundleIdentifier='local.clashforclaude.checks',CFBundleExecutable='ClashForClaudeChecks',
-        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.34',CFBundleVersion='44',CFBundleIconFile='AppIcon',
+        CFBundlePackageType='APPL',CFBundleShortVersionString='0.5.35',CFBundleVersion='45',CFBundleIconFile='AppIcon',
         CFBundleURLTypes=[dict(CFBundleURLName='local.clashforclaude.checks.gateway',CFBundleURLSchemes=['clashforclaude-checks'])],
         LSUIElement=True,LSMinimumSystemVersion='13.0',NSHighResolutionCapable=True,NSPrincipalClass='NSApplication'),f)
 PY

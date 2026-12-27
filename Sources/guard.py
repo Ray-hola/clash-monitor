@@ -29,6 +29,7 @@ import claude_runtime
 import desktop_update
 import update_checks
 import santa_policy
+import setup_checks
 import firewall_watch
 from native_status import native
 import managed_mihomo
@@ -769,6 +770,8 @@ class Application:
         self.vpn_context = None
         self.observations = leak_monitor.Monitor()
         self.manual_marker = None
+        self.setup_job = None
+        self.setup_configured = False
 
     async def setup(self):
         SUPPORT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1517,7 +1520,19 @@ class Application:
             logger.info('内置 Mihomo GLOBAL 已启动，等待隔离与出口检测通过')
         else:
             await self.privileged('prepare')
+        # Update the UI before unlocking pending launches and setup actions.
+        emit('status', **self.snapshot())
         emit('info', authorized=True, message='系统防火墙自检通过，TUN 与代理检测通过后才能启动受保护应用')
+
+    async def inspect_setup(self):
+        try:
+            report = await asyncio.to_thread(setup_checks.inspect, sys.modules[__name__],
+                                             configure=not self.setup_configured)
+            self.setup_configured = True
+            emit('setup', report=report)
+        except Exception as error:
+            logger.warning('设置向导检查未完成 · %s', error_kind(error))
+            emit('setup', report=None)
 
     async def commands(self):
         reader = asyncio.StreamReader()
@@ -1532,7 +1547,10 @@ class Application:
             try:
                 command = json.loads(line)
                 action = command['action']
-                if action == 'launch':
+                if action == 'setup':
+                    if self.setup_job is None or self.setup_job.done():
+                        self.setup_job = asyncio.create_task(self.inspect_setup())
+                elif action == 'launch':
                     await self.launch(command['target'])
                 elif action in ('authorize', 'santa'):
                     self.enable_santa = action == 'santa'
@@ -1593,6 +1611,8 @@ class Application:
             self.release_checks.stopped = True
             self.desktop_updater.cancelled = True
             tasks.extend(self.release_checks.jobs.values())
+            if self.setup_job:
+                tasks.append(self.setup_job)
             if self.desktop_confirmation:
                 tasks.append(self.desktop_confirmation)
             if self.gate:

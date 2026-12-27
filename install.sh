@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 bash build.sh
 /usr/bin/python3 scripts/migrate-checks-state.py
 BACKUP_DIR="$HOME/Library/Application Support/ClashForClaude/backups/$(date +%Y%m%d-%H%M%S)-install"
-/usr/bin/python3 - "$PWD/build" "$BACKUP_DIR" <<'PY'
+/usr/bin/python3 -IB - "$PWD/build" "$BACKUP_DIR" <<'PY'
 import ctypes,os,pathlib,subprocess,sys,uuid
 build,backup=map(pathlib.Path,sys.argv[1:])
 destination=pathlib.Path.home()/'Applications'
@@ -36,18 +36,9 @@ for name,stage in prepared:
     else:os.rename(stage,target)
     print('Installed: '+str(target))
 print('Backup: '+str(backup))
-command=destination/'Clash Monitor.app/Contents/Resources/Claude Code.command'
-entry=pathlib.Path.home()/'.local/bin/claude-guard'
-entry.parent.mkdir(parents=True,exist_ok=True)
-try:
-    entry.symlink_to(command)
-except FileExistsError:
-    if not entry.is_symlink() or os.readlink(entry)!=str(command):
-        print('Existing command left untouched: '+str(entry))
-    else:
-        print('CLI: '+str(entry))
-else:
-    print('CLI: '+str(entry))
+sys.path.insert(0, str(build.parent / 'Sources'))
+from setup_checks import shortcut
+print('CLI:', shortcut(pathlib.Path.home(), destination/'Clash Monitor.app/Contents/Resources', create=True))
 PY
 /usr/bin/python3 -IB scripts/monitor_retention.py
 if [ "${1:-}" = "--dock" ]; then

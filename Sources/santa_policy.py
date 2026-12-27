@@ -88,6 +88,10 @@ def validate_tool():
         raise ValueError('Santa 控制工具签名无效')
 
 
+class PolicyConflict(ValueError):
+    """Responding daemon whose policy Clash Monitor must not change."""
+
+
 def status():
     try:
         data = json.loads(run('status', '--json'))
@@ -95,9 +99,9 @@ def status():
     except (KeyError, TypeError, ValueError) as e:
         raise ValueError('Santa 未响应，请检查端点安全扩展和完全磁盘访问权限') from e
     if daemon.get('mode') != 'Monitor':
-        raise ValueError('Santa 不是 Monitor 模式，保留原策略')
+        raise PolicyConflict('Santa 不是 Monitor 模式，保留原策略')
     if daemon.get('static_rules') or data.get('sync', {}).get('server') or data.get('sync', {}).get('enabled'):
-        raise ValueError('Santa 受外部策略管理，保留原策略')
+        raise PolicyConflict('Santa 受外部策略管理，保留原策略')
     return data
 
 

@@ -59,6 +59,9 @@ def verify(folder, version):
             raise ValueError('Unexpected local icon in ' + app)
         binaries = [contents / 'MacOS' / executable]
         if app == 'Clash Monitor.app':
+            for filename in ('guard.py', 'setup_checks.py', 'santa_policy.py', 'Claude Code.command'):
+                if not (contents / 'Resources' / filename).is_file():
+                    raise ValueError('Missing setup dependency: ' + filename)
             binaries.extend([contents / 'MacOS/cfc-checks', contents / 'Frameworks/CMStatus.dylib'])
         for path in binaries:
             if output('/usr/bin/lipo', '-archs', path) != 'arm64':
