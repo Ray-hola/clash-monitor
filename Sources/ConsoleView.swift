@@ -561,7 +561,7 @@ private struct UpdatesPane: View {
                         Toggle("自动检查更新", isOn: automatic).toggleStyle(.switch).labelsHidden()
                     }
                     HStack(spacing: 14) {
-                        Text(model.canCheck ? "通过专用网关查询版本。下载和回滚都需要你确认。" :
+                        Text(model.canCheck ? "检查和下载使用专用网关。Claude Desktop 和 Santa 升级需手动确认。" :
                             "等待网关、防火墙和 Santa 保护通过后再查询。")
                             .foregroundStyle(.secondary).font(.callout)
                         Spacer()
@@ -576,6 +576,24 @@ private struct UpdatesPane: View {
                 }
                 product(desktop: true)
                 product(desktop: false)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        SectionTitle("Santa 启动保护")
+                        Spacer()
+                        if model.santaUpdate.phase == "available" || model.setup.report?.santa == "missing" {
+                            Button("验证并打开安装包") { model.send("santa-install") }
+                                .disabled(!model.ready || !model.firewall || model.updateBusy)
+                        }
+                        Link("官方版本 ↗", destination: URL(string: "https://github.com/northpolesec/santa/releases/latest")!)
+                    }
+                    if !model.santaUpdate.original.isEmpty {
+                        Text("已安装 " + model.santaUpdate.original +
+                            (model.santaUpdate.latest.isEmpty ? "" : "    ·    官方版本 " + model.santaUpdate.latest))
+                            .monospacedDigit().font(.callout)
+                    }
+                    Text(model.santaUpdate.detail.isEmpty ? "有受保护会话时暂缓升级。" : model.santaUpdate.detail)
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 Label("检查失败不会切换代理或关闭应用。桌面版成功启动并通过复核后，保留当前版和一份回滚备份。",
                       systemImage: "lock.shield").font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
@@ -618,6 +636,10 @@ private struct UpdatesPane: View {
                         Indicator(label: "已是最新", ok: true)
                     }
                 } else {
+                    if available || (state.phase == "failed" && !state.latest.isEmpty) {
+                        Button("验证并切换") { model.send("monitor-apply") }
+                            .disabled(!model.canCheck || model.updateBusy)
+                    }
                     Link(destination: URL(string: "https://github.com/Ray-hola/clash-monitor/releases")!) {
                         Label(available ? "查看新版本" : "查看发布页", systemImage: "arrow.up.right.square")
                             .foregroundStyle(Ink.accent(scheme))
@@ -636,8 +658,15 @@ private struct UpdatesPane: View {
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
                 if !desktop {
-                    Text("仅检查项目在 GitHub 发布的正式版，不会自动安装。")
-                        .font(.callout).foregroundStyle(.secondary)
+                    if !model.serviceVersion.isEmpty {
+                        Text("常驻保护 " + model.serviceVersion + "    ·    转发组件 " + model.transferVersion +
+                             "    ·    网关进程 " + String(model.servicePID))
+                            .monospacedDigit().font(.callout).foregroundStyle(.secondary)
+                    }
+                    Toggle("自动下载并切换签名验证通过的兼容版本", isOn: $model.autoUpgrade)
+                        .toggleStyle(.switch).controlSize(.small).disabled(model.interval == 0 || model.switching)
+                    Text("仅在控制台打开时自动切换。常驻保护发生变化时保留当前版本，等待手动升级。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 9) {
                     if let date = times.checked {
@@ -687,7 +716,7 @@ private struct Enforcement: View {
                         Spacer()
                         Toggle("自动自检", isOn: $autoProtect).toggleStyle(.switch).labelsHidden()
                     }
-                    Text("下次打开时生效。macOS 可能要求管理员验证。取消授权后保持阻断，不会重复弹窗。")
+                    Text("网关重新启动时生效。重开控制台会连接原有服务。macOS 可能要求管理员验证。")
                         .foregroundStyle(.secondary).font(.callout)
                 }
                 HStack(spacing: 15) {
@@ -702,7 +731,7 @@ private struct Enforcement: View {
                         Button(model.authorizing ? "等待授权…" : (model.santaEnabled ? "复核并修复" : "接入 Santa")) { model.send("santa") }
                             .buttonStyle(.borderedProminent).disabled(model.authorizing || model.fatal)
                     } else {
-                        Link("下载官方 Santa ↗", destination: santaURL)
+                        Button("设置 Santa") { model.selectedPage = .setup }
                     }
                 }
                 .onAppear(perform: refreshSanta)
@@ -882,7 +911,13 @@ private struct SetupPage: View {
                 catch { aid = "无法打开系统安装程序，请检查 Xcode 命令行工具。" }
             }
         case .download:
-            Link("下载官方 Santa ↗", destination: URL(string: "https://github.com/northpolesec/santa/releases/latest")!)
+            VStack(alignment: .trailing, spacing: 6) {
+                if model.setup.report?.santa == "missing" {
+                    Button("下载安装 Santa") { model.send("santa-install") }
+                        .disabled(!model.ready || !model.firewall || model.switching)
+                }
+                Link("官方安装包 ↗", destination: URL(string: "https://github.com/northpolesec/santa/releases/latest")!)
+            }
         case .openVerge:
             if let url = verge {
                 Button("打开 Clash Verge") { NSWorkspace.shared.open(url) }

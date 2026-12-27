@@ -132,7 +132,9 @@ extension GuardModel {
         if needsSantaSetup {
             switch report.santa {
             case "missing":
-                todo.append(SetupItem("santa", "安装 Santa", "拦截匹配签名的外部直启、受管桌面版与内置更新检查需要 Santa。", .download))
+                let note = ["downloading", "prepared", "failed"].contains(santaUpdate.phase) ? santaUpdate.detail :
+                    "启用系统保护后可验证并打开官方安装包。Santa 可观察全机程序启动，需你在系统窗口确认安装。"
+                todo.append(SetupItem("santa", "安装 Santa", note, .download))
             case "untrusted":
                 todo.append(SetupItem("signature", "未能验证 Santa", "安装路径、所有者或官方签名异常。请核对官方安装包。", .download))
             case "extension":

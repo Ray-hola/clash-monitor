@@ -110,6 +110,19 @@ struct TrafficWindow {
     @Published var updateOK = false
     @Published var desktopUpdate = DesktopUpdateState()
     @Published var monitorUpdate = DesktopUpdateState()
+    @Published var santaUpdate = DesktopUpdateState()
+    @Published var serviceVersion = ""
+    @Published var transferVersion = ""
+    @Published var servicePID = 0
+    @Published var switching = false
+    let consoleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+    private var acknowledgedConsole = false
+    @Published var autoUpgrade = true {
+        didSet {
+            preferences.set(autoUpgrade, forKey: "CompatibleUpdates")
+            if resident { send("auto-upgrade", target: autoUpgrade ? "on" : "off") }
+        }
+    }
     @Published var desktopTimes = CheckTimes()
     @Published var monitorTimes = CheckTimes()
     @Published var interval = 24 {
@@ -121,7 +134,7 @@ struct TrafficWindow {
     @Published var traffic = TrafficWindow()
     var canCheck: Bool { ready && firewall && santaOK && !authorizing && !fatal }
     var updateCount: Int { [desktopUpdate, monitorUpdate].filter { $0.phase == "available" }.count }
-    var updateBusy: Bool { desktopUpdate.busy || monitorUpdate.busy }
+    var updateBusy: Bool { desktopUpdate.busy || monitorUpdate.busy || switching }
     @Published var monitoring = MonitoringState()
     var scopeWarning: String? {
         if outsideClaude < 0 { return "尚未核实外部启动的 Claude 进程" }
@@ -163,6 +176,7 @@ struct TrafficWindow {
     @Published var vpnReason = "等待 VPN 必检"
     @Published var vpnChecks: [VPNCheckRow] = []
     private var process: Process?
+    private var resident = false
     private let input = Pipe()
     private let output = Pipe()
     private var buffer = Data()
@@ -187,6 +201,7 @@ struct TrafficWindow {
 
     init(preferences: UserDefaults = .standard) {
         self.preferences = preferences
+        self.autoUpgrade = preferences.object(forKey: "CompatibleUpdates") as? Bool ?? true
         // Migrate existing installations without interrupting an already configured launch.
         if preferences.object(forKey: "SetupAcknowledged") == nil {
             let record = NSHomeDirectory() + "/Library/Application Support/ClashForClaude/gateway.json"
@@ -258,7 +273,9 @@ struct TrafficWindow {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-B", "-u", script] + (CommandLine.arguments.contains("--verify-isolation") ? ["--verify-isolation"] : [])
+        resident = Bundle.main.bundleURL.pathExtension == "app"
+        p.arguments = (resident ? ["-IB", "-u", script, "--attach"] : ["-B", "-u", script]) +
+            (CommandLine.arguments.contains("--verify-isolation") ? ["--verify-isolation"] : [])
         p.standardInput = input
         p.standardOutput = output
         p.standardError = FileHandle.nullDevice
@@ -271,7 +288,7 @@ struct TrafficWindow {
             Task { @MainActor in
                 guard let self else { return }
                 self.ready = false
-                if !self.fatal { self.reason = "网关已关闭 · 受保护应用保持断网" }
+                if !self.fatal { self.reason = "控制通道已断开，无法确认保护状态。请重新打开控制台。" }
                 self.fatal = true
                 self.setup.checking = false
                 self.authorizing = false
@@ -284,6 +301,7 @@ struct TrafficWindow {
         do {
             try p.run()
             process = p
+            if resident { send("auto-upgrade", target: autoUpgrade ? "on" : "off") }
             send("update-interval", target: String(interval))
             refreshSetup()
             // Fresh installs may enroll Santa and prepare PF with one administrator prompt.
@@ -292,7 +310,8 @@ struct TrafficWindow {
             else if CommandLine.arguments.contains("--authorize") ||
                         ((setup.deferred || pendingTarget != nil) &&
                          (preferences.object(forKey: "AutoProtectOnLaunch") as? Bool ?? true)) {
-                send("authorize", target: pendingTarget == "chromium" ? pendingTarget : nil)
+                let reuse = resident && !CommandLine.arguments.contains("--authorize") && !CommandLine.arguments.contains("--verify-isolation")
+                send(reuse ? "auto-authorize" : "authorize", target: pendingTarget == "chromium" ? pendingTarget : nil)
             }
             showSetupIfNeeded()
         }
@@ -310,6 +329,10 @@ struct TrafficWindow {
             buffer.removeSubrange(...end)
             guard let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             switch d["event"] as? String {
+            case "replace":
+                if resident, let target = d["version"] as? String, target != consoleVersion {
+                    NSApplication.shared.terminate(nil)
+                }
             case "setup":
                 setup.report = (d["report"] as? [String: Any]).flatMap { report in
                     guard let data = try? JSONSerialization.data(withJSONObject: report) else { return nil }
@@ -334,6 +357,13 @@ struct TrafficWindow {
                 update(\.updateOK, review?["ok"] as? Bool ?? false)
                 update(\.desktopUpdate, DesktopUpdateState(d["desktop_update"] as? [String: Any]))
                 update(\.monitorUpdate, DesktopUpdateState(d["monitor_update"] as? [String: Any]))
+                if let runtime = d["runtime"] as? [String: Any] {
+                    update(\.serviceVersion, runtime["service"] as? String ?? "")
+                    update(\.transferVersion, runtime["transfer"] as? String ?? "")
+                    update(\.servicePID, runtime["pid"] as? Int ?? 0)
+                    update(\.switching, runtime["busy"] as? Bool ?? false)
+                    update(\.santaUpdate, DesktopUpdateState(runtime["santa"] as? [String: Any]))
+                }
                 let schedule = d["check_schedule"] as? [String: [String: Any]]
                 update(\.desktopTimes, CheckTimes(schedule?["desktop"]))
                 update(\.monitorTimes, CheckTimes(schedule?["monitor"]))
@@ -370,6 +400,10 @@ struct TrafficWindow {
                     update(\.vpnChecks, rows)
                 }
                 checks.updateGateway(d)
+                if resident && !acknowledgedConsole && ready && firewall && santaOK && tun && vpnReady {
+                    acknowledgedConsole = true
+                    send("console-ready", target: consoleVersion)
+                }
                 processPendingLaunch()
             case "error", "info":
                 update(\.message, d["message"] as? String ?? "")
@@ -482,7 +516,7 @@ struct TrafficWindow {
 
     func send(_ action: String, target: String? = nil) {
         guard process?.isRunning == true else { return }
-        if action == "authorize" || action == "santa" {
+        if action == "authorize" || action == "santa" || action == "auto-authorize" {
             guard !authorizing else { return }
             setup.authorizationError = ""
             setup.activeEnrollment = action == "santa"
@@ -516,8 +550,8 @@ struct TrafficWindow {
     func shutdown() {
         quitting = true
         checks.stop()
-        send("quit")
-        // Pipe EOF also closes the gate. Sandboxed applications cannot fall back to direct.
+        if !resident { send("quit") }
+        // The control pipe belongs to the console only. Stop the gateway explicitly.
         try? input.fileHandleForWriting.close()
     }
 }
@@ -595,7 +629,8 @@ struct MainConsole: View {
             }
             Button(model.manual ? "重新检测代理" : "立即断网") { model.send(model.manual ? "resume" : "block") }
             Divider()
-            Button("退出网关（受保护应用保持断网）") { NSApplication.shared.terminate(nil) }
+            Button("退出控制台（网关继续保护）") { NSApplication.shared.terminate(nil) }
+            Button("停止网关并断网") { model.send("quit"); NSApplication.shared.terminate(nil) }
         }
     }
 }

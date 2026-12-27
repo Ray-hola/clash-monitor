@@ -22,6 +22,11 @@ import sys
 import tempfile
 import time
 from typing import NamedTuple
+if __name__ == '__main__':
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import resident
+import relay
+import handoff
 import vpn_check
 import leak_monitor
 from claude_binding import Binding
@@ -176,7 +181,11 @@ async def tun_probe():
 
 
 def emit(kind, **values):
-    print(json.dumps(dict(event=kind, **values), ensure_ascii=False), flush=True)
+    line = json.dumps(dict(event=kind, **values), ensure_ascii=False)
+    if '--service' in sys.argv:
+        resident.publish((line + '\n').encode())
+    else:
+        print(line, flush=True)
 
 
 def validate_entry(listeners, proxies, port=UPSTREAM_PORT):
@@ -386,6 +395,7 @@ class Gate:
         self.probe_deadline = 0.0
         self.generation = 0
         self.connections = set()
+        self.worker = relay.transfer
         self.pending = set()
         self.available = None
         self.closed = False
@@ -539,6 +549,7 @@ class Gate:
             self.pending.discard(writer)
             self.connections.add(writer)
             generation = self.generation
+            worker = self.worker
             # Fixed loopback upstream only. There is deliberately no target parsing or DNS.
             try:
                 remote, upstream = await asyncio.wait_for(
@@ -553,24 +564,25 @@ class Gate:
                 return
 
             async def pump(src, dst, direction):
-                while True:
-                    data = await src.read(65536)
+                async def forward(data):
                     # Do not forward a byte in either direction while rechecking.
                     while self.audit_pause is not None and generation == self.generation:
                         await self.audit_pause.event.wait()
                     if generation != self.generation or not self.permitted():
-                        return
+                        return False
                     if not data:
                         if dst.can_write_eof():
                             dst.write_eof()
                             await dst.drain()
-                        return
+                        return False
                     if direction == 'upload':
                         self.upload += len(data)
                     else:
                         self.download += len(data)
                     dst.write(data)
                     await dst.drain()
+                    return True
+                await worker(src.read, forward)
 
             tasks = [asyncio.create_task(pump(reader, upstream, 'upload')),
                      asyncio.create_task(pump(remote, writer, 'download'))]
@@ -722,6 +734,7 @@ def save_gateway_port(port, managed=False):
 
 class Application:
     def __init__(self):
+        self.console = resident.Server(SUPPORT) if '--service' in sys.argv else None
         self.gate = None
         self.children = {}
         self.quit = None
@@ -745,6 +758,7 @@ class Application:
         self.claude_updates = None
         self.desktop_updater = desktop_update.Updater()
         self.release_checks = update_checks.Checks(self.desktop_updater)
+        self.upgrades = handoff.Center(self, HOME, SUPPORT, emit)
         self.desktop_confirmation = None
         self.santa_required = False
         self.enable_santa = False
@@ -1012,6 +1026,7 @@ class Application:
                     claude_updates=self.claude_updates if self.audit_current() else None,
                     desktop_update=self.desktop_updater.state,
                     monitor_update=self.release_checks.monitor,
+                    runtime=self.upgrades.snapshot(),
                     check_schedule=self.release_checks.snapshot(),
                     outside_claude=-1 if self.outside_claude is None else len(self.outside_claude),
                     reason=('系统 ps 身份复核中 · 已暂停转发' if self.gate.audit_pause else self.gate.last_reason),
@@ -1454,7 +1469,10 @@ class Application:
                 self.invalidate_path(PROXY_EXPIRED,
                                 f'health_age_ms={int((time.monotonic() - self.gate.last_success) * 1000)} '
                                 f'cycle_deadline={self.gate.probe_deadline:.3f}')
-            self.release_checks.tick(self, SUPPORT, claude_binary)
+            if not self.upgrades.busy():
+                self.release_checks.tick(self, SUPPORT, claude_binary)
+                if self.console:
+                    self.upgrades.tick()
             emit('status', **self.snapshot())
             await asyncio.sleep(0.5)
 
@@ -1535,24 +1553,47 @@ class Application:
             emit('setup', report=None)
 
     async def commands(self):
-        reader = asyncio.StreamReader()
-        protocol = asyncio.StreamReaderProtocol(reader)
-        transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
+        if self.console:
+            await self.console.start()
+        else:
+            reader = asyncio.StreamReader()
+            protocol = asyncio.StreamReaderProtocol(reader)
+            transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
         while True:
-            line = await reader.readline()
-            if not line:
-                emit('info', message='控制台连接已关闭，网关进入断网状态')
-                self.quit.set()
-                return
             try:
-                command = json.loads(line)
+                if self.console:
+                    try:
+                        if self.console.connected:
+                            sender, command = await self.console.commands.get()
+                        else:
+                            sender, command = await asyncio.wait_for(self.console.commands.get(), 20)
+                    except asyncio.TimeoutError:
+                        if not self.console.connected:
+                            self.quit.set()
+                            return
+                        continue
+                    if sender not in resident.clients and command['action'] not in ('quit', 'block'):
+                        continue
+                else:
+                    line = await reader.readline()
+                    if not line:
+                        self.quit.set()
+                        return
+                    command = json.loads(line)
                 action = command['action']
                 if action == 'setup':
                     if self.setup_job is None or self.setup_job.done():
                         self.setup_job = asyncio.create_task(self.inspect_setup())
                 elif action == 'launch':
                     await self.launch(command['target'])
-                elif action in ('authorize', 'santa'):
+                elif action == 'auto-authorize' and self.upgrades.confirm:
+                    # Never start an administrator action from a replacement console.
+                    emit('status', **self.snapshot())
+                    emit('info', authorized=True, message='正在核验新版控制台连接')
+                elif action == 'auto-authorize' and self.audit_current() and not self.verify_isolation:
+                    emit('status', **self.snapshot())
+                    emit('info', authorized=True, message='已连接正在运行的网关，沿用本次防火墙核验')
+                elif action in ('authorize', 'santa', 'auto-authorize'):
                     self.enable_santa = action == 'santa'
                     try:
                         await self.authorize(command.get('target'))
@@ -1566,8 +1607,20 @@ class Application:
                         self.observations.request()
                 elif action == 'update-interval':
                     self.release_checks.configure(command['target'])
+                elif action == 'auto-upgrade':
+                    self.upgrades.automatic = command.get('target') == 'on'
+                elif action == 'console-ready' and self.console:
+                    self.upgrades.acknowledge(sender, command.get('target'))
+                elif action in ('santa-install', 'monitor-apply') and self.console:
+                    if not self.release_checks.jobs:
+                        self.upgrades.start(action)
+                    else:
+                        emit('info', message='请等待当前版本查询完成')
                 elif action == 'check-updates':
-                    self.release_checks.tick(self, SUPPORT, claude_binary, manual=True)
+                    if not self.upgrades.busy():
+                        self.release_checks.tick(self, SUPPORT, claude_binary, manual=True)
+                        if self.console:
+                            self.upgrades.tick(manual=True)
                 elif action in ('desktop-check', 'desktop-prepare', 'desktop-rollback'):
                     binary = claude_binary()
                     self.desktop_updater.start(self, SUPPORT, binary.parents[2] if binary else None,
@@ -1617,6 +1670,9 @@ class Application:
                 tasks.append(self.desktop_confirmation)
             if self.gate:
                 await self.gate.close()
+            await self.upgrades.stop()
+            if self.console:
+                await self.console.close()
             if self.audit_task:
                 tasks.append(self.audit_task)
             for task in tasks:
@@ -1637,4 +1693,7 @@ class Application:
 
 
 if __name__ == '__main__':
-    asyncio.run(Application().run())
+    if '--attach' in sys.argv:
+        resident.attach(SUPPORT)
+    else:
+        asyncio.run(Application().run())

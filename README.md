@@ -6,7 +6,7 @@ macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Cl
 
 [下载 Apple Silicon 版本](https://github.com/Ray-hola/clash-monitor/releases/latest) · [安装、权限和依赖说明](docs/INSTALL.md)
 
-预构建包使用本地临时签名，未通过 Apple 公证。需要现有 Clash Verge Rev、TUN、专用代理入口和系统 Python 3。Santa 由用户独立安装。基础网关可单独运行，拦截签名匹配的外部启动、受管桌面版及内置更新检查依赖 Santa。
+预构建包使用本地临时签名，未通过 Apple 公证。需要现有 Clash Verge Rev、TUN、专用代理入口和系统 Python 3。向导可下载和验证 Santa 官方安装包，安装与扩展授权由用户在系统窗口确认。基础网关可单独运行，拦截签名匹配的外部启动、受管桌面版及内置更新检查依赖 Santa。
 
 ```
 受保护应用（专用进程身份）→ 本地网关 → 现有 Clash 127.0.0.1:7893 → 代理节点
@@ -27,16 +27,27 @@ macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Cl
 
 只有从保护入口启动并继承专用身份的进程受保护。已运行的普通窗口无法补加身份，控制台会拒绝复用它们。已有受保护的桌面应用可以重新识别并继续使用。
 
+## 常驻网关和兼容升级（0.6.0 起）
+
+从 0.5.x 迁移需要择时退出旧网关并打开新版一次，受保护连接可能中断，macOS 可能要求验证。0.6.0 将网关、监测和防火墙核验留在后台。退出控制台或按 ⌘Q 后继续保护，重新打开会核对进程身份并连接原网关。要彻底退出，在菜单栏选择「停止网关并断网」。不注册开机登录项。
+
+「软件更新」显示控制台、常驻保护和转发组件各自的版本及网关进程号。启用自动检查时，默认允许自动下载和切换兼容版本，可单独关闭。只有控制台在线、专用网关与 Santa 核验通过时才尝试切换。全程通过现有网关下载，校验独立发布签名、包摘要、版本、三个应用和常驻组件。新窗口确认连接前，原控制台继续工作。已建立的连接保留原转发函数，新连接使用新版本。所有连接共用原有安全检查和阻断机制。
+
+- 更新不替换正在运行的常驻保护组件。防火墙、网关核心、原生必检程序、更新信任根等有实质变化时会提示择时手动升级。已关闭的保护不会通过升级自动恢复。
+- 交接期间出错时尝试恢复原应用。成功后优先保留一个已验证可回滚的版本。正在使用或无法验证的备份会保留。若系统在文件替换中突然断电，可能留下未完成的 `.handoff-*` 目录，此时停止自动更新并保留现场。
+- 控制台自身启动失败或关闭不代表网络停止。控制台与后台失联时，请先重新打开控制台确认。后台网关本身结束后原有防火墙限制仍保留。
+- 通过「设置向导」安装 Santa，或在「软件更新」中检查 Santa。安装请求需用户主动发起，有受保护会话时暂缓升级。应用只提供核验过的官方版本。权限、全机影响和更新验证见[安装指南](docs/INSTALL.md)。
+
 ## 控制台与自动检查更新（0.5.31 起）
 
 0.5.34 的应用图标是手持流量监测仪的橙色像素小螃蟹。概览、启动保护、软件更新与两个网络诊断页使用统一的边距和标题层级，通过留白分区。菜单栏仍用状态图标区分正常、告警和阻断。
 
 概览显示最近 60 秒的网关上传和下载速率。曲线取自本次运行的实际累计字节数，采样中断后重新开始，不写入磁盘。右上角「代理」可查看路径或重新检测，侧栏可切换到启动保护、软件更新、Claude 检测和网络连通。
 
-「软件更新」默认在每次启动且网关、防火墙、Santa 均就绪后分别检查 Claude Desktop 与 Clash Monitor，此后每 24 小时检查一次。可以改为每 6 小时、每周或关闭，偏好保存到本机。关闭自动检查后仍可点「立即检查」。控制台窗口关闭、菜单栏进程仍运行时，检查继续。退出 Clash Monitor 后不再检查。
+「软件更新」默认在每次启动且网关、防火墙、Santa 均就绪后分别检查 Claude Desktop 与 Clash Monitor，此后每 24 小时检查一次。可以改为每 6 小时、每周或关闭，偏好保存到本机。关闭自动检查后仍可点「立即检查」。控制台窗口关闭、菜单栏进程仍运行时，检查继续。停止后台网关后不再检查。
 
 - 两项检查均通过现有专用网关发送固定地址的 HTTPS 请求。断网或保护未通过时等待恢复。每项独立计时，失败后间隔 15 分钟、1 小时重试，连续失败后回到正常周期。网络切换会使在途结果失效。
-- Claude Desktop 复用官方版本接口。只有点击「下载并验证」才会获取程序包。Clash Monitor 查询 [GitHub Releases](https://github.com/Ray-hola/clash-monitor/releases) 的最新正式版，不读取分支和普通标签，不自动下载或执行代码。未发布、检查失败和已是最新分别显示。点击「查看发布页」会交给默认浏览器打开。
+- Claude Desktop 复用官方版本接口。只有点击「下载并验证」才会获取程序包。Clash Monitor 查询 [GitHub Releases](https://github.com/Ray-hola/clash-monitor/releases) 的最新正式版，不读取分支和普通标签，兼容更新由独立开关控制。未发布、检查失败和已是最新分别显示。点击「查看发布页」会交给默认浏览器打开。
 - 侧栏角标和菜单栏中的「软件更新」显示可用更新数。页面中的检查时间仅记录本次启动以来的结果。
 
 ## Claude Desktop 安全更新（0.5.29 起）
@@ -53,7 +64,7 @@ macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Cl
 
 ## 启动自检和持续监控（0.5.25 起）
 
-打开应用时默认发起一次系统保护自检，可在「启动保护」关闭下次自动自检。不会安装登录项、自动打开 Claude、自动添加 Santa 规则或代替 macOS 授权。授权被取消或自检未通过时网关不放行，可在「概览」手动重试。关闭窗口后菜单栏进程继续监控，完全退出后停止。此版本起手动断网会保存在用户目录中，重开后仍需主动恢复。
+打开应用时默认发起一次系统保护自检，可在「启动保护」关闭下次自动自检。不会安装登录项、自动打开 Claude、自动添加 Santa 规则或代替 macOS 授权。授权被取消或自检未通过时网关不放行，可在「概览」手动重试。关闭窗口后菜单栏进程继续监控，选择「停止网关并断网」后停止。此版本起手动断网会保存在用户目录中，重开后仍需主动恢复。
 
 「概览 → 持续监控」不依赖检测页是否打开，也不会清空完整检测记录。
 
@@ -90,7 +101,7 @@ macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Cl
 
 ## Claude Code CLI（0.5.20）
 
-更新后退出并重新打开 Clash Monitor，启用系统保护。等待检测通过后，在项目目录运行以下命令。控制台的「Claude Code → 在终端启动」和菜单栏的「打开 Claude Code」也可从个人主目录新开会话。
+首次启用或需要重启服务时，选择「停止网关并断网」，再重新打开 Clash Monitor 启用系统保护。等待检测通过后，在项目目录运行以下命令。控制台的「Claude Code → 在终端启动」和菜单栏的「打开 Claude Code」也可从个人主目录新开会话。
 
 ```sh
 claude-guard --version
@@ -106,7 +117,7 @@ claude-guard --help
 
 如已由归墟安装 Claude Code，可在项目目录运行 `/usr/bin/python3 -IB scripts/connect-claude.py schedule`。此操作检查官方签名，保存两个原始符号链接的目标，当前网关和命令不变。使用 `/usr/bin/python3 -IB scripts/connect-claude.py status` 查看状态。
 
-下次手动退出并重新打开已安装的 Clash Monitor 后，网关取得独占锁，再将 `~/.local/bin/claude` 与 `~/.quixu/bin/claude` 接入保护入口。此时直接运行 `claude` 即可。系统保护尚未启用或检测未通过时，启动器拒绝运行。已运行的独立会话需要退出重开。绑定后默认使用归墟原有的 npm 包内程序，并在每次启动前验证签名。安装包缺失或签名失效时不会改用桌面版。
+下次停止网关并重新打开已安装的 Clash Monitor 后，网关取得独占锁，再将 `~/.local/bin/claude` 与 `~/.quixu/bin/claude` 接入保护入口。此时直接运行 `claude` 即可。系统保护尚未启用或检测未通过时，启动器拒绝运行。已运行的独立会话需要退出重开。绑定后默认使用归墟原有的 npm 包内程序，并在每次启动前验证签名。安装包缺失或签名失效时不会改用桌面版。
 
 若归墟包内的 `node_modules/.bin/claude` 仍指向官方原始相对路径，接入时也会切换这个链接，撤销时一并恢复。归墟重装 CLI 后，已接入的网关每 5 秒复查入口，只尝试恢复已登记的原始链接，其他文件或目标保留不动。出现入口变更提示时请使用 `claude-guard`。链接修复只方便日常使用，不防止更新与修复之间的直启。使用 `/usr/bin/python3 -IB scripts/connect-claude.py restore` 可撤销待生效设置，或恢复已接入的原始链接。撤销后普通命令不再自动受到保护。
 
@@ -196,7 +207,7 @@ IPinfo 等来源返回 HTTP 429 后，按来源独立退避 60、120、240、480
 
 首次升级请关闭之前由旧网关启动的受保护应用及控制台。打开 Clash Chromium 后按 macOS 提示授权。首次启动从本机已生效的 Clash 配置导入节点、代理组和规则，并在 `~/Library/Application Support/ClashChromium/mihomo-profile.json` 保存权限为 `0600` 的副本。节点切换由内置 Mihomo 处理，并保存到私有选择文件。
 
-内置 Mihomo 在 `127.0.0.1:17893` 运行 GLOBAL 模式和固定代理组。受保护进程只能连接独立的本地网关端口，UDP、IPv6 直连和其他本地端口由专用组规则阻断。随附内核关闭 TUN 和自动路由，系统路由、DNS 设置和系统代理由原有程序管理。网站 DNS 经代理，节点本身的域名通过独立的加密 DNS 解析。代理路径、出口、应用隔离和 HTTPS 必检通过后才允许访问网络。节点变化、内核退出、防火墙规则变化或监督进程失联会使旧放行结果失效。退出 Clash Monitor 时，管理进程停止内核并清理运行目录。
+内置 Mihomo 在 `127.0.0.1:17893` 运行 GLOBAL 模式和固定代理组。受保护进程只能连接独立的本地网关端口，UDP、IPv6 直连和其他本地端口由专用组规则阻断。随附内核关闭 TUN 和自动路由，系统路由、DNS 设置和系统代理由原有程序管理。网站 DNS 经代理，节点本身的域名通过独立的加密 DNS 解析。代理路径、出口、应用隔离和 HTTPS 必检通过后才允许访问网络。节点变化、内核退出、防火墙规则变化或监督进程失联会使旧放行结果失效。停止网关时，管理进程停止内核并清理运行目录。
 
 构建时提供 Apple Silicon `Chromium.app`，并把 Mihomo 可执行文件、许可证、来源说明和四个地理数据库放入同一目录。使用 `CFC_CHROMIUM_APP=/path/to/Chromium.app CFC_MIHOMO_BUNDLE=/path/to/mihomo-bundle bash build.sh`，改用 `bash install.sh` 可同时安装控制台和浏览器入口。打包脚本会在需要时为随附副本添加本机签名。上游 Chromium snapshot 供原型验证使用，更新引擎需要重新打包。
 
@@ -294,12 +305,14 @@ bash build.sh
 cargo test --release --offline --locked --manifest-path checks-rs/Cargo.toml
 /usr/bin/python3 -m unittest discover -s tests -v
 /usr/bin/python3 -IB tests/run_setup_flow.py
+/usr/bin/python3 -IB tests/run_handoff.py
+/usr/bin/python3 -IB tests/run_native_handoff.py
 node tests/test_checks_frontend.cjs
 ```
 
 需要更新本机应用时，执行 `bash install.sh`。上面的构建与回归命令不会替换正在运行的应用。
 
-发布维护者可以在依赖缓存和 Rust 标准库版权文档就绪后，在干净的 Git 工作区运行 `/usr/bin/python3 -IB scripts/release.py`。脚本从当前提交重新构建，仅打包三个应用、安装说明、源码标识和依赖声明。它跳过本机 Claude 图标，排除可选的 Chromium 与 Mihomo，解压验证签名、版本和架构后，在 `build/releases/<提交号>/` 输出 ZIP 和 SHA-256 清单。脚本不会安装或上传。
+发布维护者可以在依赖缓存和 Rust 标准库版权文档就绪后，在干净的 Git 工作区运行 `/usr/bin/python3 -IB scripts/release.py`。脚本从当前提交重新构建，仅打包三个应用、安装说明、源码标识和依赖声明。它跳过本机 Claude 图标，排除可选的 Chromium 与 Mihomo，解压验证签名、版本和架构后，在 `build/releases/<提交号>/` 输出 ZIP 和 SHA-256 清单。脚本不会安装或上传。需要供自动更新使用时运行 `/usr/bin/python3 -IB scripts/release.py --sign`，使用仓库外的专用发布私钥签署清单并自动核验。发布 ZIP、`SHA256SUMS.txt` 和 `SHA256SUMS.txt.sig`。未签名的版本不能自动安装。不要上传签名私钥。
 
 检测后端使用 Rust，原生界面使用 SwiftUI / WebKit，网关与 PF 启动器保留 Python 3 / Ruby YAML 实现；当前构建目标为 Apple Silicon，SDK 默认优先使用已验证的 macOS 26.5，未安装时从 Xcode Command Line Tools 自动选择，也可通过 SDKROOT 指定与本机编译器匹配的版本。首次构建需要 Rust / Cargo、Xcode Command Line Tools、Python 3 与 Ruby，并需先运行 cargo fetch 下载依赖；build.sh 使用本地依赖缓存离线构建。安装前备份旧 App，不自动关闭用户应用或更换浏览器入口。
 
@@ -312,6 +325,8 @@ node tests/test_checks_frontend.cjs
 | Sources/ConsoleView.swift | 控制台各页面和持久保留的检测区域 |
 | Sources/Setup.swift、Sources/setup_checks.py | 首次设置、依赖与权限诊断、快捷入口检查 |
 | Sources/ChecksApp.swift | 内嵌检测视图及受限 WebKit 桥接 |
+| Sources/resident.py、Sources/relay.py | 后台控制通道和分版本连接转发 |
+| Sources/handoff.py、Sources/delivery.py | 受保护下载、更新签名、交接和回滚 |
 | Sources/guard.py | 本地网关、只读检测及启动编排 |
 | Sources/firewall.py | 局部 PF、自检及降权启动 |
 | Sources/status.c、Sources/native_status.py | 读取 Darwin 进程身份和接口地址 |
@@ -326,9 +341,9 @@ node tests/test_checks_frontend.cjs
 
 ## 卸载
 
-启用过 Santa 时，先完全退出 Claude Desktop、受保护 CLI 和控制台。若已接入 Desktop 缓存，先在仓库目录运行 `sudo /usr/bin/python3 -IB scripts/claude-cache.py restore --uid "$(id -u)"` 恢复原路径。恢复时核对链接与原件，保留期间的更新。请勿删除专用目录内的缓存原件。删除控制台不会移除 Santa 规则。通过 Santa 工具仅移除本项目管理、注释为 `Clash Monitor Claude v1` 且标识和表达式匹配的规则，保留其他策略。若单独应用过文件或目录限制，再按相应备份恢复。
+启用过 Santa 时，先完全退出 Claude Desktop、受保护 CLI，并在菜单栏选择「停止网关并断网」。若已接入 Desktop 缓存，先在仓库目录运行 `sudo /usr/bin/python3 -IB scripts/claude-cache.py restore --uid "$(id -u)"` 恢复原路径。恢复时核对链接与原件，保留期间的更新。请勿删除专用目录内的缓存原件。删除控制台不会移除 Santa 规则。通过 Santa 工具仅移除本项目管理、注释为 `Clash Monitor Claude v1` 且标识和表达式匹配的规则，保留其他策略。若单独应用过文件或目录限制，再按相应备份恢复。
 
-保存工作，完全退出受保护应用与控制台。确认没有专用身份进程后，管理员仅清理本 App 锚点：
+保存工作，退出受保护应用并选择「停止网关并断网」。确认没有专用身份进程后，管理员仅清理本 App 锚点：
 
 ```sh
 sudo /sbin/pfctl -a "com.apple/clashforclaude-$(id -u)" -F rules

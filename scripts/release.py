@@ -1,4 +1,4 @@
-"""Make a macOS arm64 ZIP from a committed tree. No installs, uploads or credentials."""
+"""Build a macOS arm64 ZIP. Only --sign uses the local dedicated release key."""
 import hashlib
 import json
 import os
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import argparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from monitor_retention import APPS, signed_version
@@ -59,7 +60,9 @@ def verify(folder, version):
             raise ValueError('Unexpected local icon in ' + app)
         binaries = [contents / 'MacOS' / executable]
         if app == 'Clash Monitor.app':
-            for filename in ('guard.py', 'setup_checks.py', 'santa_policy.py', 'Claude Code.command'):
+            for filename in ('guard.py', 'setup_checks.py', 'santa_policy.py', 'Claude Code.command',
+                             'resident.py', 'relay.py', 'delivery.py', 'handoff.py', 'release_signers',
+                             'monitor_retention.py'):
                 if not (contents / 'Resources' / filename).is_file():
                     raise ValueError('Missing setup dependency: ' + filename)
             binaries.extend([contents / 'MacOS/cfc-checks', contents / 'Frameworks/CMStatus.dylib'])
@@ -82,6 +85,9 @@ def verify(folder, version):
 
 
 def main():
+    args = argparse.ArgumentParser()
+    args.add_argument('--sign', action='store_true', help='Sign the checksum with the private release key')
+    options = args.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise ValueError('Build on an Apple Silicon Mac')
     if output('git', 'status', '--porcelain'):
@@ -119,8 +125,23 @@ def main():
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         out = destination / commit
         out.mkdir(exist_ok=True)
-        archive.replace(out / archive.name)
-        (out / 'SHA256SUMS.txt').write_text(f'{digest}  {archive.name}\n')
+        manifest = temp / 'SHA256SUMS.txt'
+        manifest.write_text(f'{digest}  {archive.name}\n')
+        signature = temp / 'SHA256SUMS.txt.sig'
+        if options.sign:
+            key = Path.home() / '.config/clash-monitor-signing/releases'
+            if key.is_symlink() or not key.is_file() or key.stat().st_mode & 0o077 or key.stat().st_uid != os.getuid():
+                raise ValueError('Release signing key not protected')
+            subprocess.run(['/usr/bin/ssh-keygen', '-Y', 'sign', '-f', key, '-n', 'clash-monitor-release',
+                            manifest], check=True)
+            sys.path.insert(0, str(source / 'Sources'))
+            from delivery import verify_manifest
+            if verify_manifest(manifest.read_bytes(), signature.read_bytes(), archive.name) != digest:
+                raise ValueError('Release signature verification failed')
+        elif (out / signature.name).exists():
+            raise ValueError('Refusing to replace an existing signed release with an unsigned build')
+        for item in [archive, manifest] + ([signature] if options.sign else []):
+            item.replace(out / item.name)
         print(f'{commit}\n{out / archive.name}\n{digest}')
 
 
