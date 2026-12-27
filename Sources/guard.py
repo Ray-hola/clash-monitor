@@ -23,6 +23,12 @@ import tempfile
 import time
 from typing import NamedTuple
 import vpn_check
+import leak_monitor
+from claude_binding import Binding
+import claude_runtime
+import desktop_update
+import update_checks
+import santa_policy
 import firewall_watch
 from native_status import native
 import managed_mihomo
@@ -203,40 +209,93 @@ def validate_entry(listeners, proxies, port=UPSTREAM_PORT):
             members = node.get('all')
             if not isinstance(members, list) or not members or node.get('now') not in members:
                 raise ValueError('代理组状态不完整')
-            visiting.add(name)
-            stack.append((name, True))
-            stack.extend((member, False) for member in reversed(members))
         elif kind not in allowed:
             raise ValueError('专用入口包含未知或非代理节点类型')
         else:
-            verified.add(name)
+            members = ()
+        visiting.add(name)
+        stack.append((name, True))
+        stack.extend((member, False) for member in reversed(members))
+        dialer = node.get('dialer-proxy')
+        if dialer is not None and not isinstance(dialer, str):
+            raise ValueError('上游代理无效')
+        if dialer:
+            stack.append((dialer, False))
 
 
-def listener_stamp(path):
-    info = path.stat()
+LISTENER_LIMIT = 2 * 1024 * 1024  # Same limit as the native VPN preflight.
+LISTENER_CHANGED = '检测期间 Clash 专用入口配置发生变化'
+
+
+def listener_stamp(info):
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= LISTENER_LIMIT:
+        raise ValueError('Clash 专用入口配置文件类型或大小异常')
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def listener_bytes(path):
+    # An atomic replacement can leave the open descriptor pointing at the old
+    # inode. Only accept a concurrent rewrite after a stable, byte-identical read.
+    previous = None
+    for _ in range(2):
+        stamp = listener_stamp(path.stat())
+        with path.open('rb') as source:
+            data = source.read(LISTENER_LIMIT + 1)
+            current = listener_stamp(os.fstat(source.fileno()))
+        if len(data) != stamp[2] or (previous is not None and data != previous):
+            break
+        if stamp == current == listener_stamp(path.stat()):
+            return data, stamp
+        previous = data
+    raise ValueError(LISTENER_CHANGED)
+
+
 @lru_cache(maxsize=8)
-def listener_json(path, stamp):
-    # Cache parsing only. Every probe still stats the file and reads live proxies.
-    ruby = ('require "yaml"; require "json"; '
-            'c=YAML.load_file(ARGV[0]); STDOUT.write(JSON.generate(c["listeners"] || []))')
-    p = subprocess.run(['/usr/bin/ruby', '-e', ruby, path],
-                       capture_output=True, text=True, timeout=1)
-    if p.returncode:
-        raise ValueError('无法读取 Clash 专用入口')
-    return p.stdout
+def listener_json(path, managed, digest):
+    # Never retain the complete profile (including secrets) in an LRU key/value.
+    # Parse the exact bytes we hashed, not a second YAML open by a subprocess.
+    data, _ = listener_bytes(path)
+    if hashlib.sha256(data).digest() != digest:
+        raise ValueError(LISTENER_CHANGED)
+    if not managed:
+        ruby = ('require "yaml"; require "json"; '
+                'c=YAML.load(STDIN.read); STDOUT.write(JSON.generate(c["listeners"] || []))')
+        p = subprocess.run(['/usr/bin/ruby', '-e', ruby], input=data,
+                           capture_output=True, timeout=1)
+        if p.returncode:
+            raise ValueError('无法读取 Clash 专用入口')
+        data = p.stdout
+    entries = json.loads(data)
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError('Clash 专用入口配置格式无效')
+    return json.dumps([{key: entry.get(key) for key in ('port', 'listen', 'type', 'proxy')}
+                       for entry in entries])
+
+
+def listener_snapshot(managed):
+    path = managed_mihomo.runtime() / 'listeners.json' if managed else CLASH_CONFIG
+    data, stamp = listener_bytes(path)
+    digest = hashlib.sha256(data).digest()
+    entries = json.loads(listener_json(path, managed, digest))
+    return path, stamp, digest, entries
+
+
+def verify_snapshot(path, stamp, digest, managed):
+    if managed_mihomo.selected() != managed:
+        raise ValueError('检测期间代理内核发生变化')
+    if listener_stamp(path.stat()) == stamp:
+        return stamp
+    data, current = listener_bytes(path)
+    if hashlib.sha256(data).digest() != digest:
+        raise ValueError(LISTENER_CHANGED)
+    return current
 
 
 def entry_listeners():
-    if managed_mihomo.selected():
-        return json.loads((managed_mihomo.runtime() / 'listeners.json').read_text(encoding='utf-8'))
-    stamp = listener_stamp(CLASH_CONFIG)
-    payload = listener_json(str(CLASH_CONFIG), stamp)
-    if listener_stamp(CLASH_CONFIG) != stamp:
-        raise ValueError('检测期间 Clash 专用入口配置发生变化')
-    return json.loads(payload)
+    managed = managed_mihomo.selected()
+    path, stamp, digest, entries = listener_snapshot(managed)
+    verify_snapshot(path, stamp, digest, managed)
+    return entries
 
 
 def clash_proxies():
@@ -254,25 +313,50 @@ def clash_proxies():
         connection.close()
 
 
+def live_route(listeners, port):
+    proxies = clash_proxies()
+    validate_entry(listeners, proxies, port)
+    pending = [next(item['proxy'] for item in listeners if item.get('port') == port)]
+    route = {}
+    while pending:
+        name = pending.pop()
+        if name in route:
+            continue
+        node = proxies[name]
+        kind = str(node.get('type', '')).lower()
+        # Inline node definitions are covered by the full profile digest.
+        # External providers can update independently of that profile.
+        attributes = {key: node.get(key) for key in (
+            'provider-name', 'dialer-proxy', 'interface', 'routing-mark', 'server', 'port', 'network')}
+        if node.get('provider-name'):
+            attributes['id'] = node.get('id')
+        if node.get('dialer-proxy'):
+            pending.append(node['dialer-proxy'])
+        if kind in {'selector', 'fallback', 'urltest', 'loadbalance'}:
+            attributes['now'] = node['now']
+            pending.append(node['now'])
+            if kind == 'loadbalance':
+                attributes['all'] = node['all']
+                pending.extend(node['all'])
+        route[name] = (kind, attributes)
+    return route
+
+
 def inspect_entry():
     managed = managed_mihomo.selected()
     port = managed_mihomo.PORT if managed else UPSTREAM_PORT
-    config = managed_mihomo.runtime() / 'listeners.json' if managed else CLASH_CONFIG
-    stamp = listener_stamp(config)
-    listeners, proxies = entry_listeners(), clash_proxies()
-    validate_entry(listeners, proxies, port)
-    selected = next(item['proxy'] for item in listeners if item.get('port') == port)
-    route = []
-    while True:
-        node = proxies[selected]
-        kind = str(node.get('type', '')).lower()
-        route.append((selected, kind))
-        if kind not in {'selector', 'fallback', 'urltest', 'loadbalance'}:
-            break
-        selected = node['now']
-    if listener_stamp(config) != stamp:
-        raise ValueError('检测期间 Clash 专用入口配置发生变化')
-    return hashlib.sha256(json.dumps((stamp, route), ensure_ascii=False).encode()).hexdigest()
+    path, stamp, digest, listeners = listener_snapshot(managed)
+    route = live_route(listeners, port)
+    current = verify_snapshot(path, stamp, digest, managed)
+    if current != stamp:
+        # The first controller read may have preceded a reload. Revalidate once
+        # within the original deadline. Never retry a bad or different route.
+        if live_route(listeners, port) != route:
+            raise ValueError('配置重写期间实际代理路径发生变化')
+        if verify_snapshot(path, current, digest, managed) != current:
+            raise ValueError('检测期间 Clash 专用入口配置持续重写，无法确认路径')
+    identity = json.dumps((port, route), ensure_ascii=False, sort_keys=True).encode()
+    return hashlib.sha256(digest + identity).hexdigest()
 
 
 async def entry_probe():
@@ -522,10 +606,14 @@ class Gate:
 
 
 def claude_binary():
+    if os.path.lexists(SUPPORT / 'DesktopUpdates/current'):
+        if not santa_policy.configured(os.getuid()):
+            raise ValueError('受管 Claude Desktop 需要 Santa 启动保护')
+        return None
     for app in [pathlib.Path('/Applications/Claude.app'), HOME / 'Applications/Claude.app',
                 HOME / 'Downloads/Claude.app']:
         binary = app / 'Contents/MacOS/Claude'
-        if binary.is_file():
+        if claude_runtime.restricted(app, os.getuid()) or binary.is_file():
             return binary
     raise ValueError('未找到 Claude.app，请安装到「应用程序」或保留在「下载」中')
 
@@ -559,6 +647,7 @@ def protected_instances():
     claude_paths = {str(app / 'Contents/MacOS/Claude') for app in (
         pathlib.Path('/Applications/Claude.app'), HOME / 'Applications/Claude.app', HOME / 'Downloads/Claude.app')}
     chromium, chromium_profile = chromium_paths(HOME)
+    claude_paths.add(str(santa_policy.root(uid) / santa_policy.MAIN))
     targets = {path: 'claude' for path in claude_paths}
     targets.update({str(CHROME): 'chrome', str(chromium): 'chromium'})
     browser_profiles = {'chrome': PROFILE, 'chromium': chromium_profile}
@@ -648,12 +737,27 @@ class Application:
         self.check_server = None
         self.panel_server = None
         self.panel_socket = None
+        self.code_pid = None
+        self.code_launchers = {}
+        self.code_sessions = 0
+        self.santa = None
+        self.claude_updates = None
+        self.desktop_updater = desktop_update.Updater()
+        self.release_checks = update_checks.Checks(self.desktop_updater)
+        self.desktop_confirmation = None
+        self.santa_required = False
+        self.enable_santa = False
+        self.outside_claude = None
+        self.code_binding = Binding(HOME, SUPPORT)
+        self.code_entry = 'guard'
+        self.code_check_at = 0.0
         self.blocked_port = 0
         self.uid = os.getuid()
         self.identity = 60000 + self.uid
         self.executables = {
             'claude': tuple(os.fsencode(base / 'Claude.app/Contents/MacOS/Claude') for base in
-                            (pathlib.Path('/Applications'), HOME / 'Applications', HOME / 'Downloads')),
+                            (pathlib.Path('/Applications'), HOME / 'Applications', HOME / 'Downloads',
+                             santa_policy.root(self.uid))),
             'chrome': (os.fsencode(CHROME),),
             'chromium': (os.fsencode(chromium_paths(HOME)[0]),),
         }
@@ -663,6 +767,8 @@ class Application:
         self.health = HealthProbe()
         self.vpn_probe = vpn_check.VPNProbe()
         self.vpn_context = None
+        self.observations = leak_monitor.Monitor()
+        self.manual_marker = None
 
     async def setup(self):
         SUPPORT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -689,6 +795,13 @@ class Application:
         upstream = managed_mihomo.PORT if self.managed_session else UPSTREAM_PORT
         self.gate = Gate(upstream, require_tun=True, require_vpn=True)
         self.gate.backend_current = self.backend_current
+        # The automatic startup check must never undo an explicit offline choice.
+        self.manual_marker = SUPPORT / 'manual-block'
+        try:
+            self.manual_marker.lstat()
+            self.gate.manual = True
+        except FileNotFoundError:
+            pass
         try:
             saved_port = gateway_port(existing)
             if saved_port in (UPSTREAM_PORT, managed_mihomo.PORT):
@@ -703,8 +816,51 @@ class Application:
         self.check_server = await asyncio.start_server(sink, '127.0.0.1', 0)
         self.blocked_port = self.check_server.sockets[0].getsockname()[1]
         await self.start_panel()
-        self.gate.block('已找回现有受保护实例，请启用系统保护恢复连接' if existing else '请先启用系统防火墙保护')
+        if self.gate.manual:
+            self.gate.block('保留上次手动断网 · 需手动恢复')
+        else:
+            self.gate.block('已找回现有受保护实例，等待系统保护自检' if existing else '等待系统防火墙自检')
         emit('info', message='本地网关已启动，仅转发到现有 Clash 127.0.0.1:7893')
+        self.santa_required = santa_policy.configured(self.uid)
+        self.connect_local_code()
+
+    def connect_local_code(self):
+        # Only an installed gateway that acquired the exclusive lock can bind
+        # the commands. Installing an update leaves the current session intact.
+        binding = self.code_binding
+        if pathlib.Path(__file__).resolve().parent != binding.command.parent or not binding.requested():
+            return
+        try:
+            binding.apply()
+            self.code_entry = 'claude'
+            logger.info('本机 Claude Code 入口已接入 · 等待保护检测通过后允许启动')
+        except (OSError, ValueError) as error:
+            self.code_entry = 'changed'
+            logger.warning('本机 Claude Code 入口未接入 · %s', error)
+            emit('info', message='本机 claude 入口未接入，请使用 claude-guard 并检查网关日志')
+
+    def local_code_entry(self):
+        # Re-bind only the original, opted-in links after a package upgrade.
+        # This is convenience only. Enforcement must precede the first exec.
+        if self.code_entry in ('claude', 'changed') and time.monotonic() >= self.code_check_at:
+            self.code_check_at = time.monotonic() + 5
+            previous = self.code_entry
+            try:
+                binding = self.code_binding
+                if not binding.requested():
+                    self.code_entry = 'guard'
+                    return self.code_entry
+                if not binding.connected():
+                    binding.apply()
+                    if not binding.connected():
+                        raise ValueError('不识别更新后的 Claude Code 入口')
+                    logger.info('Claude Code 更新后已重新接入原有链接')
+                self.code_entry = 'claude'
+            except (OSError, ValueError) as error:
+                self.code_entry = 'changed'
+                if previous != 'changed':
+                    logger.warning('Claude Code 入口无法自动恢复 · 请使用 claude-guard · %s', error)
+        return self.code_entry
 
     async def start_panel(self):
         path = SUPPORT / PANEL_SOCKET_NAME
@@ -722,6 +878,8 @@ class Application:
             await self.close_panel()
 
     async def close_panel(self):
+        for channel in list(self.code_launchers.values()):
+            channel.close()
         if self.panel_server:
             self.panel_server.close()
             await self.panel_server.wait_closed()
@@ -731,9 +889,18 @@ class Application:
             self.panel_socket = None
 
     def set_manual(self, blocked):
+        if self.manual_marker and not blocked:
+            self.manual_marker.unlink(missing_ok=True)
         self.gate.manual = blocked
         self.good = 0
         self.gate.block('手动断网 · 受保护应用已阻断' if blocked else '正在重新检测，连续两次成功后恢复')
+        if self.manual_marker and blocked:
+            try:
+                self.manual_marker.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise ValueError('当前已阻断，但无法保存断网状态，请勿重启网关') from error
 
     def panel_status(self):
         gate = self.gate
@@ -748,14 +915,70 @@ class Application:
                     vpn=gate.vpn_current(), vpn_reason=gate.vpn_reason, log=logs,
                     managed=managed_mihomo.selected())
 
+    def santa_state(self):
+        if not self.santa_required:
+            return dict(ok=False, enabled=False, detail='尚未接入 Santa')
+        if not self.audit_current() or not self.santa:
+            return dict(ok=False, enabled=True, detail='等待核验 Santa 启动规则')
+        return dict(enabled=True, **self.santa)
+
+    def code_status(self):
+        if self.santa_required and not self.santa_state()['ok']:
+            return dict(ok=False, error=self.santa_state()['detail'])
+        if not self.audit_current():
+            return dict(ok=False, error='防火墙监测尚未就绪，请检查 Clash Monitor 的系统保护')
+        if not self.gate.permitted():
+            return dict(ok=False, error=self.gate.last_reason if not self.gate.ready else '代理或隔离检测待复核，请稍后重试')
+        if self.code_pid not in self.code_launchers or self.code_launchers[self.code_pid].is_closing():
+            return dict(ok=False, error='Claude Code 启动器未就绪，请在 Clash Monitor 重新启用系统保护')
+        return dict(ok=True, pid=self.code_pid, port=self.gate.server.sockets[0].getsockname()[1])
+
+    async def code_channel(self, reader, writer, pid, message):
+        if message == b'code-listen\n':
+            if pid in self.code_launchers:
+                return
+            self.code_launchers[pid] = writer
+            try:
+                await reader.read(1)
+            finally:
+                self.code_launchers.pop(pid, None)
+            return
+        status = self.code_status()
+        if not status['ok'] or message != f'code-start {self.code_pid}\n'.encode():
+            logger.warning('Claude Code 启动被拒绝 · %s', status.get('error', '启动器已更换'))
+            return
+        self.code_sessions += 1
+        try:
+            writer.write(json.dumps(status).encode() + b'\n')
+            await writer.drain()
+            logger.info('Claude Code 会话已接入 · pid=%d', pid)
+            await reader.read(1)
+        finally:
+            self.code_sessions -= 1
+            logger.info('Claude Code 会话已结束 · pid=%d', pid)
+
     async def handle_panel(self, reader, writer):
         try:
             uid, gid = ctypes.c_uint(), ctypes.c_uint()
             sock = writer.get_extra_info('socket')
             if (ctypes.CDLL(None).getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0
-                    or (uid.value, gid.value) != (os.getuid(), self.identity)):
+                    or uid.value != os.getuid()):
                 return
             message = await asyncio.wait_for(reader.readline(), 2)
+            # Ordinary terminals can only discover the launcher. Do not return
+            # logs, accept controls or change the admission state on this path.
+            if message == b'code-status\n':
+                status = self.code_status()
+                if not status['ok']:
+                    logger.warning('Claude Code 启动被拒绝 · %s', status['error'])
+                writer.write(json.dumps(status).encode() + b'\n')
+                await writer.drain()
+                return
+            if gid.value != self.identity:
+                return
+            if message == b'code-listen\n' or message.startswith(b'code-start '):
+                await self.code_channel(reader, writer, sock.getsockopt(0, 2), message)
+                return
             if message in (b'block\n', b'resume\n'):
                 self.set_manual(message == b'block\n')
             elif message != b'status\n':
@@ -780,6 +1003,14 @@ class Application:
             applications[target] = active
             applications[target + '_pid'] = self.children[target] if active else 0
         return dict(ready=self.gate.permitted(), manual=self.gate.manual,
+                    monitoring=self.observations.snapshot(self.gate),
+                    code_available=self.code_pid in self.code_launchers, code_sessions=self.code_sessions,
+                    code_entry=self.local_code_entry(), santa=self.santa_state(),
+                    claude_updates=self.claude_updates if self.audit_current() else None,
+                    desktop_update=self.desktop_updater.state,
+                    monitor_update=self.release_checks.monitor,
+                    check_schedule=self.release_checks.snapshot(),
+                    outside_claude=-1 if self.outside_claude is None else len(self.outside_claude),
                     reason=('系统 ps 身份复核中 · 已暂停转发' if self.gate.audit_pause else self.gate.last_reason),
                     firewall=self.audit_current(), audited_processes=self.audit_count,
                     tun=tun_current, tun_device=self.gate.tun_device if tun_current else '', tun_reason=tun_reason,
@@ -830,6 +1061,17 @@ class Application:
 
     def audit_sample(self, sample):
         now = firewall_watch.now()
+        updates = sample.get('updates')
+        if updates != self.claude_updates:
+            self.claude_updates = updates
+            if updates:
+                logger.log(logging.INFO if updates['ok'] else logging.WARNING,
+                           'Claude 自动复核 · %s', updates['detail'])
+        if sample.get('santa') != self.santa:
+            self.santa = sample.get('santa')
+            if self.santa:
+                self.santa_required = True
+                logger.log(logging.INFO if self.santa['ok'] else logging.WARNING, 'Santa · %s', self.santa['detail'])
         if self.firewall_ok and not self.audit_current():
             self.audit_failed('防火墙或进程身份监测超时 · 保持阻断')
         if not firewall_watch.valid(sample, now):
@@ -847,8 +1089,16 @@ class Application:
                 self.gate.available.clear()
             logger.info('系统 ps 身份复核 · 暂停转发 · %s', sample.get('reason'))
         elif not sample['ok']:
+            reason = str(sample.get('reason', '防火墙或进程身份异常'))
+            if sample.get('recheck_ps') is True:
+                if sample['checked'] <= self.audit_stamp:
+                    reason += ' · 复核样本时间未递增'
+                elif now - sample['checked'] >= firewall_watch.RECHECK_LIMIT:
+                    reason += ' · 首轮采样已超过复核时限'
+                else:
+                    reason += ' · 网关未放行或已有复核，不能保留连接'
             self.audit_stamp = max(self.audit_stamp, sample['checked'])
-            self.audit_failed(str(sample.get('reason', '防火墙或进程身份异常')) + ' · 保持阻断')
+            self.audit_failed(reason + ' · 保持阻断')
         elif (type(sample.get('count')) is not int or sample['count'] < 0
               or sample['checked'] <= self.audit_stamp):
             self.audit_failed('进程身份快照无效 · 保持阻断')
@@ -906,6 +1156,10 @@ class Application:
         self.audit_sample(sample)
         if not self.firewall_ok:
             raise ValueError(self.gate.last_reason)
+        previous = self.code_launchers.get(self.code_pid)
+        self.code_pid = result.get('code_pid')
+        if previous is not None:
+            previous.close()
         if result.get('isolation'):
             logger.info('独立身份防火墙对照实测 · %s', json.dumps(result['isolation'], sort_keys=True))
             self.verify_isolation = False
@@ -920,6 +1174,8 @@ class Application:
         if target:
             args += ['--target', target]
         if token:
+            if self.enable_santa:
+                args.append('--enable-santa')
             args += ['--gateway-pid', str(os.getpid()), '--watch-token', token]
             if self.verify_isolation:
                 args += ['--verify-isolation']
@@ -1108,6 +1364,7 @@ class Application:
             self.vpn_result = report
             previous = self.gate.vpn_current()
             self.gate.update_vpn(report)
+            self.observations.note_exit(report)
             temporary = vpn_check.retryable(report)
             attempts = attempts + 1 if temporary else 0
             if temporary:
@@ -1157,6 +1414,29 @@ class Application:
                     self.vpn_wake.set()
             await asyncio.sleep(0.5)
 
+    async def monitor_external_claude(self):
+        # A direct launch without our group never traverses Gate. Closing Gate
+        # would disrupt protected sessions without stopping that process.
+        next_peers = 0
+        port = self.gate.server.sockets[0].getsockname()[1]
+        while True:
+            try:
+                observed = await asyncio.to_thread(native.outside_claude, self.uid, self.identity)
+            except (OSError, ValueError):
+                observed = None
+            if self.outside_claude != observed:
+                if observed is None:
+                    logger.warning('无法核实网关外的 Claude 进程')
+                elif observed:
+                    logger.warning('发现外部启动的 Claude，未受网关保护 · pid=%s', observed)
+                elif self.outside_claude:
+                    logger.info('前次检测到的网关外 Claude 进程已退出')
+                self.outside_claude = observed
+            if time.monotonic() >= next_peers:
+                await self.observations.check_peers(native, self.uid, self.identity, port)
+                next_peers = time.monotonic() + leak_monitor.PEER_INTERVAL
+            await asyncio.sleep(1)
+
     async def status_loop(self):
         while True:
             if self.gate.backend_current and self.firewall_ok and not self.audit_current():
@@ -1171,6 +1451,7 @@ class Application:
                 self.invalidate_path(PROXY_EXPIRED,
                                 f'health_age_ms={int((time.monotonic() - self.gate.last_success) * 1000)} '
                                 f'cycle_deadline={self.gate.probe_deadline:.3f}')
+            self.release_checks.tick(self, SUPPORT, claude_binary)
             emit('status', **self.snapshot())
             await asyncio.sleep(0.5)
 
@@ -1188,6 +1469,8 @@ class Application:
         if running_targets()[target]:
             raise ValueError('请先保存工作并完全退出当前 %s，再从这里启动；现有进程无法补加专用防火墙身份' % label)
         if target == 'claude':
+            if self.santa_required and not self.santa_state()['ok']:
+                raise ValueError(self.santa_state()['detail'])
             claude_binary()
         elif not (CHROME if target == 'chrome' else chromium_paths(HOME)[0]).is_file():
             raise ValueError('未安装 Google Chrome' if target == 'chrome' else '未安装 Clash Chromium')
@@ -1196,7 +1479,25 @@ class Application:
         await asyncio.sleep(0.7)
         if not self.alive(target):
             raise ValueError('应用启动后立即退出，请查看本地 applications.log')
+        if target == 'claude' and result.get('desktop_version') and self.santa_required:
+            self.desktop_confirmation = asyncio.create_task(self.confirm_desktop(
+                result['pid'], result['desktop_version'], self.gate.generation))
         emit('info', message=label + ' 已在专用防火墙身份下启动')
+
+    async def confirm_desktop(self, pid, version, generation):
+        def check():
+            if (self.children.get('claude') != pid or not self.alive('claude')
+                    or generation != self.gate.generation or not self.gate.permitted()
+                    or not self.audit_current() or not self.santa_state()['ok']):
+                raise desktop_update.UpdateError('进程或网关保护已变化，保留原有备份')
+        try:
+            await asyncio.sleep(5)
+            check()
+            if await asyncio.to_thread(desktop_update.confirm, SUPPORT, version, check):
+                self.desktop_updater.state = dict(phase='current', original=version,
+                    detail=f'{version} 已通过受保护启动复核，已保留上一版可供回滚。')
+        except Exception as exc:
+            logger.warning('Claude Desktop 更新复核未完成 · %s', desktop_update.update_error(exc))
 
     async def authorize(self, target):
         use_managed = target == 'chromium' or self.managed_session or (managed_mihomo.bundle(HOME) / 'mihomo').is_file()
@@ -1216,7 +1517,7 @@ class Application:
             logger.info('内置 Mihomo GLOBAL 已启动，等待隔离与出口检测通过')
         else:
             await self.privileged('prepare')
-        emit('info', message='系统防火墙自检通过；TUN 与代理检测通过后才能启动受保护应用')
+        emit('info', authorized=True, message='系统防火墙自检通过，TUN 与代理检测通过后才能启动受保护应用')
 
     async def commands(self):
         reader = asyncio.StreamReader()
@@ -1233,10 +1534,28 @@ class Application:
                 action = command['action']
                 if action == 'launch':
                     await self.launch(command['target'])
-                elif action == 'authorize':
-                    await self.authorize(command.get('target'))
+                elif action in ('authorize', 'santa'):
+                    self.enable_santa = action == 'santa'
+                    try:
+                        await self.authorize(command.get('target'))
+                    finally:
+                        self.enable_santa = False
+                        self.santa_required = self.santa_required or santa_policy.configured(self.uid)
                 elif action in ('block', 'resume'):
                     self.set_manual(action == 'block')
+                elif action == 'sample-dns':
+                    if self.gate.permitted():
+                        self.observations.request()
+                elif action == 'update-interval':
+                    self.release_checks.configure(command['target'])
+                elif action == 'check-updates':
+                    self.release_checks.tick(self, SUPPORT, claude_binary, manual=True)
+                elif action in ('desktop-check', 'desktop-prepare', 'desktop-rollback'):
+                    binary = claude_binary()
+                    self.desktop_updater.start(self, SUPPORT, binary.parents[2] if binary else None,
+                                               action == 'desktop-prepare', action == 'desktop-rollback')
+                elif action == 'desktop-cancel':
+                    self.desktop_updater.cancelled = True
                 elif action == 'quit':
                     self.quit.set()
                     return
@@ -1257,7 +1576,9 @@ class Application:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 asyncio.get_running_loop().add_signal_handler(sig, stop_signal, sig)
             tasks = [asyncio.create_task(self.monitor()), asyncio.create_task(self.monitor_tun()), asyncio.create_task(self.monitor_vpn()), asyncio.create_task(self.status_loop()),
-                     asyncio.create_task(self.commands())]
+                     asyncio.create_task(self.commands()), asyncio.create_task(self.observations.run(self.gate))]
+            if native is not None:
+                tasks.append(asyncio.create_task(self.monitor_external_claude()))
             quit_task = asyncio.create_task(self.quit.wait())
             done, _ = await asyncio.wait(tasks + [quit_task], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -1269,6 +1590,11 @@ class Application:
         except Exception as e:
             emit('fatal', message=str(e))
         finally:
+            self.release_checks.stopped = True
+            self.desktop_updater.cancelled = True
+            tasks.extend(self.release_checks.jobs.values())
+            if self.desktop_confirmation:
+                tasks.append(self.desktop_confirmation)
             if self.gate:
                 await self.gate.close()
             if self.audit_task:

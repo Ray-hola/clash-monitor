@@ -1,42 +1,90 @@
 import AppKit
 
-let folder = CommandLine.arguments[1]
-try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+private func rgb(_ hex: Int) -> NSColor {
+    NSColor(srgbRed: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 255) / 255,
+            blue: CGFloat(hex & 255) / 255, alpha: 1)
+}
+
+private func block(_ rect: CGRect, radius: CGFloat, colors: [Int], depth: CGFloat = 0, rim: CGFloat = 0) {
+    if depth > 0 {
+        rgb(0xb8472d).setFill()
+        NSBezierPath(roundedRect: rect.offsetBy(dx: 0, dy: -depth), xRadius: radius, yRadius: radius).fill()
+    }
+    let face = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+    NSGradient(colors: colors.map(rgb))!.draw(in: face, angle: -90)
+    if rim > 0 {
+        NSColor.white.withAlphaComponent(0.17).setStroke()
+        let edge = NSBezierPath(roundedRect: rect.insetBy(dx: rim / 2, dy: rim / 2), xRadius: radius, yRadius: radius)
+        edge.lineWidth = rim
+        edge.stroke()
+    }
+}
+
+// The crab holds the traffic display. Small icons use solid sides and a bolder trace.
+private func drawMark(_ ctx: CGContext, small: Bool) {
+    let bounds = CGRect(x: 72, y: 72, width: 880, height: 880)
+    ctx.saveGState()
+    if !small {
+        ctx.setShadow(offset: CGSize(width: 0, height: -12), blur: 24, color: NSColor.black.withAlphaComponent(0.28).cgColor)
+    }
+    block(bounds, radius: 204, colors: [0xfffdf8, 0xf7eddf], rim: small ? 0 : 5)
+    ctx.restoreGState()
+
+    let body = CGRect(x: 260, y: 389, width: 504, height: 378)
+    let unit: CGFloat = small ? 60 : 48
+    let depth: CGFloat = small ? 0 : 14
+    let radius: CGFloat = small ? 1 : 8
+    let orange = [0xffac78, 0xff8658, 0xf37147]
+    ctx.saveGState()
+    if !small {
+        ctx.setShadow(offset: CGSize(width: 0, height: -16), blur: 24, color: rgb(0x1c0903).withAlphaComponent(0.24).cgColor)
+    }
+    for x in [320, 416, 560, 656] as [CGFloat] {
+        let foot = CGRect(x: x - (unit - 48) / 2, y: 235, width: unit, height: 176)
+        block(foot, radius: radius, colors: [0xd35331, 0xff8758], depth: depth * 0.6)
+    }
+    block(body, radius: radius * 1.6, colors: orange, depth: depth, rim: small ? 0 : 4)
+    ctx.restoreGState()
+    for x in [368, 608] as [CGFloat] {
+        let eye = CGRect(x: x - (unit - 48) / 2, y: 592, width: unit, height: 96)
+        block(eye, radius: radius / 2, colors: [0x140f15, 0x33232a])
+    }
+
+    let screen = CGRect(x: 228, y: 325, width: 568, height: 218)
+    block(screen.offsetBy(dx: 0, dy: -12), radius: 36, colors: [0x090e16, 0x15161e])
+    block(screen, radius: 36, colors: [0x323742, 0x131922], rim: 5)
+    ctx.setLineWidth(small ? 43 : 29)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.setStrokeColor(rgb(0x61f9c0).cgColor)
+    ctx.addLines(between: [
+        CGPoint(x: 339, y: 425), CGPoint(x: 423, y: 425), CGPoint(x: 474, y: 503),
+        CGPoint(x: 540, y: 361), CGPoint(x: 591, y: 444), CGPoint(x: 685, y: 444)
+    ])
+    ctx.strokePath()
+    for x in [167, 754] {
+        block(CGRect(x: x, y: 385, width: 103, height: 110), radius: radius, colors: orange, depth: depth, rim: small ? 0 : 4)
+    }
+}
+
+let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 for size in [16, 32, 64, 128, 256, 512, 1024] {
-    let image = NSImage(size: NSSize(width: size, height: size))
-    image.lockFocus()
-    let s = CGFloat(size) / 1024
-    let transform = NSAffineTransform()
-    transform.scale(by: s)
-    transform.concat()
-    NSColor(calibratedRed: 0.06, green: 0.10, blue: 0.12, alpha: 1).setFill()
-    NSBezierPath(roundedRect: NSRect(x: 20, y: 20, width: 984, height: 984), xRadius: 218, yRadius: 218).fill()
-    let shield = NSBezierPath()
-    shield.move(to: NSPoint(x: 512, y: 844))
-    shield.line(to: NSPoint(x: 794, y: 728))
-    shield.line(to: NSPoint(x: 764, y: 430))
-    shield.curve(to: NSPoint(x: 512, y: 180), controlPoint1: NSPoint(x: 740, y: 300), controlPoint2: NSPoint(x: 600, y: 210))
-    shield.curve(to: NSPoint(x: 260, y: 430), controlPoint1: NSPoint(x: 424, y: 210), controlPoint2: NSPoint(x: 284, y: 300))
-    shield.line(to: NSPoint(x: 230, y: 728))
-    shield.close()
-    NSColor(calibratedRed: 0.34, green: 0.83, blue: 0.65, alpha: 1).setStroke()
-    shield.lineWidth = 35
-    shield.stroke()
-    let route = NSBezierPath()
-    route.move(to: NSPoint(x: 380, y: 600))
-    route.line(to: NSPoint(x: 500, y: 480))
-    route.line(to: NSPoint(x: 680, y: 660))
-    route.lineWidth = 45
-    route.lineCapStyle = .round
-    route.lineJoinStyle = .round
-    NSColor(calibratedRed: 0.90, green: 0.79, blue: 0.62, alpha: 1).setStroke()
-    route.stroke()
-    image.unlockFocus()
-    let bitmap = NSBitmapImageRep(data: image.tiffRepresentation!)!
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let graphics = NSGraphicsContext(bitmapImageRep: bitmap)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = graphics
+    let scale = CGFloat(size) / 1024
+    graphics.cgContext.scaleBy(x: scale, y: scale)
+    drawMark(graphics.cgContext, small: size <= 32)
+    NSGraphicsContext.restoreGraphicsState()
     let png = bitmap.representation(using: .png, properties: [:])!
-    let name = size == 1024 ? "icon_512x512@2x.png" : "icon_\(size)x\(size).png"
-    try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
-    if [32, 64, 256, 512].contains(size) {
-        try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent("icon_\(size/2)x\(size/2)@2x.png"))
+    if size != 1024 {
+        try png.write(to: folder.appendingPathComponent("icon_\(size)x\(size).png"))
+    }
+    if [32, 64, 256, 512, 1024].contains(size) {
+        try png.write(to: folder.appendingPathComponent("icon_\(size/2)x\(size/2)@2x.png"))
     }
 }

@@ -46,12 +46,9 @@ sudo /usr/bin/python3 -I scripts/audit-network-scope.py audit --uid "$(id -u)" >
 
 因此没有将外层沙箱安装到生产应用，也没有使用 `--no-sandbox` 关闭浏览器原有沙箱。此路线无法通过当前兼容性验收。
 
-另外只读审查了 [LuLu v4.6.0](https://github.com/objective-see/LuLu/releases/tag/v4.6.0) 的正式版代码，未下载或安装其 DMG：
+## LuLu 4.6.0 实验结论
 
-- [Rule.generateKey](https://github.com/objective-see/LuLu/blob/v4.6.0/LuLu/Shared/Rule.m#L167)对 Developer ID 签名程序主要按签名标识与签发者归类。普通 Chrome 与专用资料窗口使用同一签名程序，不能直接用永久程序规则断言只影响专用窗口。临时 PID / 子树规则存在，但本项目尚未验证其启动竞态及完整子进程覆盖。
-- [FilterDataProvider 的 DNS / 代发处理](https://github.com/objective-see/LuLu/blob/v4.6.0/LuLu/Extension/FilterDataProvider.m#L1400)明确处理共享 mDNSResponder 套接字，并对来源进程已退出、代发进程仍存活的流量放行。直接阻断共享解析器套接字可能牵连其他请求，不能将全局关闭 DNS 放行当成已证明不影响其他应用的修复。
-
-LuLu 不是本次已部署或已验收的解决方案。当前没有更改生产应用、扩大 PF 规则或安装第三方系统扩展。
+在本机 IPv4 回环测试中，放行指定网关的 TCP 连接后，部分 ICMP 测试也收到回包。该方案未通过仅允许网关 TCP 流量的验收，未接入 Clash Monitor。测试只涉及本机，不能据此推断存在公网泄漏。普通与专用 Chrome 的区分、共享 DNS 代发的隔离仍未验证。
 
 ## 后续边界设计要求
 
@@ -61,4 +58,4 @@ Apple 的 [NEFilterPacketProvider](https://developer.apple.com/documentation/net
 
 Apple [WWDC25 的 Network Extension 说明](https://developer.apple.com/videos/play/wwdc2025/234/)确认 NEFilterDataProvider 能接收 TCP/UDP 以外的 IP 协议，包括 ICMP。SDK 还区分 sourceAppAuditToken 和实际创建套接字进程的 sourceProcessAuditToken。这是可继续研究的原生过滤方向，但本机缺少部署签名，用户也确认没有开发者账号，不能声称该方案已安装或解决共享代发边界。
 
-另一条方向是独立客机：把受保护应用和代理约束放入单独操作系统边界，对唯一虚拟网络出口按全部协议拒绝非网关路径，避免依赖宿主机共享服务的进程归属。此方案仍须验证 DNS、IPv6、ICMP、代理故障、网关退出和宿主机对照流量；尚未重新创建客机。用户此前取消过虚拟机方案，本次需要明确选择后才能恢复该架构。
+用户本次再次明确拒绝独立客机，要求保留宿主机轻量版。后续工作按这个约束推进，不恢复虚拟机；宿主机方案未通过的路径必须保留为已知边界，不能标记为已修复。

@@ -41,6 +41,14 @@ pub fn verification_client(port: u16) -> Result<Client> {
     }
     client_with_timeouts(port, 4, 8)
 }
+// Fresh resolver names cannot benefit from a previous DNS or TLS connection.
+// Do not change the time budget for VPN admission, health or latency tests.
+pub fn resolver_client(port: u16) -> Result<Client> {
+    if !gateway_port_allowed(port) {
+        return Err("DNS 采样仅允许通过应用网关".into());
+    }
+    client_with_timeouts(port, 6, 8)
+}
 // Per-request caps in health.rs retain the shorter ordinary probe timeout.
 pub fn health_client(port: u16) -> Result<Client> {
     client_with_timeouts(port, 6, if port == MANAGED_UPSTREAM { 8 } else { 7 })
@@ -360,6 +368,12 @@ fn visit(
     ) {
         return Err("包含未知或非代理节点".into());
     }
+    if !node["dialer-proxy"].is_null() {
+        let dialer = node["dialer-proxy"].as_str().ok_or("上游代理无效")?;
+        if !dialer.is_empty() {
+            height = height.max(1 + visit(dialer, proxies, trail, verified)?);
+        }
+    }
     trail.remove(name);
     verified.insert(name.into(), height);
     Ok(height)
@@ -406,6 +420,18 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    #[test]
+    fn dialer_chain_is_part_of_entry_validation() {
+        let listeners = json!([{"port":7893,"listen":"127.0.0.1","type":"mixed","proxy":"first"}]);
+        let mut proxies = json!({"first":{"type":"Vless","dialer-proxy":"second"},
+                                 "second":{"type":"Vless"}});
+        validate_entry(&listeners, &proxies).unwrap();
+        for invalid in ["DIRECT", "first", "missing"] {
+            proxies["second"]["dialer-proxy"] = json!(invalid);
+            assert!(validate_entry(&listeners, &proxies).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn normal_proxy_delay_beyond_old_limit_is_measured() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

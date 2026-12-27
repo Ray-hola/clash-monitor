@@ -3,6 +3,7 @@ mod gateway;
 mod health;
 mod listeners;
 mod net;
+mod resolver;
 mod server;
 mod vpn;
 
@@ -35,6 +36,10 @@ async fn main() {
             if vpn::run(port, device).await.is_err() { std::process::exit(1); }
         }
         "serve" => server::run(port).await,
+        "resolver-sample" => match resolver::sample(port).await {
+            Ok(sample) => println!("{sample}"),
+            Err(_) => std::process::exit(1),
+        },
         "vpn" if port > 0 => {
             let mut bytes = Vec::new();
             let read = tokio::time::timeout(

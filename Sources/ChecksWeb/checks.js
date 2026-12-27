@@ -97,10 +97,19 @@ function parseDNS(source, text) {
   }
   return result;
 }
+const dnsLabels={'dns-fastly':'Fastly','dns-surfshark':'Surfshark','dns-v4':'BrowserLeaks IPv4','dns-v6':'BrowserLeaks IPv6'};
+function dnsCoverage(samples, observed) {
+  const missing=Object.keys(dnsLabels).filter(key=>!observed.has(key)).map(key=>dnsLabels[key]);
+  const domestic=[...samples.values()].some(row=>String(row.cc).toUpperCase()==='CN');
+  const label=domestic?'观察到 CN 解析器':samples.size?(samples.size+' 个解析器'):'未取得有效样本';
+  return {label:label+' · '+observed.size+'/4 项有样本',
+    tone:domestic?'red':missing.length?'amber':'green', missing:missing.join('、')};
+}
 async function runClaude() {
   if(!online || claudeRunning)return;
   claudeRunning=true;updateButtons();$('runClaude').textContent='检测中…';badge($('dnsBadge'),'检测中','neutral');
-  let responses=0,completed=0;const currentDNS=new Map();
+  let completed=0;const currentDNS=new Map(),observed=new Set();
+  $('dnsBadge').title='';
   const tasks=['com','ai'].map(async key=>{
     const response=await bridge('probe',{key:'claude-'+key});
     if(response.paused)return;
@@ -116,15 +125,18 @@ async function runClaude() {
   for(const source of sources)tasks.push((async()=>{
     const response=await bridge('probe',{key:source});
     if(response.ok && response.status===200)try {
-      for(const row of parseDNS(source,response.text))currentDNS.set(row.ip,row);
-      responses++;
+      for(const row of parseDNS(source,response.text)) {
+        observed.add(source);
+        if(String(currentDNS.get(row.ip)?.cc).toUpperCase()!=='CN')currentDNS.set(row.ip,row);
+      }
     } catch {}
   })());
   await Promise.allSettled(tasks);
   if(currentDNS.size)state.dns=[...currentDNS.values()];
   renderDNS();
-  const domestic=[...currentDNS.values()].some(row=>row.cc?.toUpperCase()==='CN');
-  badge($('dnsBadge'),domestic?'观察到 CN 解析器':currentDNS.size?('已观察 '+currentDNS.size+' 个解析器'):'未取得有效样本',domestic?'red':currentDNS.size?'green':'amber');
+  const coverage=dnsCoverage(currentDNS,observed);
+  badge($('dnsBadge'),coverage.label,coverage.tone);
+  $('dnsBadge').title=coverage.missing?'未取得样本的项目 · '+coverage.missing:'';
   if(!currentDNS.size && state.dns.length)badge($('dnsBadge'),'本次未取得样本 · 保留上次结果','amber');
   if(completed||currentDNS.size){state.lastRun=Date.now();save();renderDate();}claudeRunning=false;$('runClaude').textContent='重新检测';updateButtons();
 }

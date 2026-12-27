@@ -8,11 +8,129 @@ struct VPNCheckRow: Identifiable, Equatable {
     let detail: String
 }
 
+struct MonitoringState: Equatable {
+    var dns = "等待系统保护"
+    var state = "paused"
+    var busy = false
+    var requested = false
+    var retry = false
+    var checked: Date?
+    var exitChange: Date?
+    var peers = "等待连接抽查"
+    var other = 0
+    var partial = true
+
+    init(_ value: [String: Any]? = nil) {
+        guard let value else { return }
+        dns = value["detail"] as? String ?? "未取得解析器样本"
+        state = value["state"] as? String ?? "unknown"
+        busy = value["busy"] as? Bool ?? false
+        requested = value["requested"] as? Bool ?? false
+        retry = value["retry"] as? Bool ?? false
+        if let t = value["checked"] as? Double { checked = Date(timeIntervalSince1970: t) }
+        if let t = value["exit_change"] as? Double { exitChange = Date(timeIntervalSince1970: t) }
+        guard let sample = value["peers"] as? [String: Int],
+              let count = sample["processes"], let gateway = sample["gateway"],
+              let extra = sample["other"], let missed = sample["partial"] else { return }
+        other = extra
+        partial = missed > 0
+        peers = "\(count) 个进程 · \(gateway) 条连接指向网关"
+        if extra > 0 { peers += " · \(extra) 条其他连接" }
+        if partial { peers += " · \(missed) 个进程采样不完整" }
+    }
+}
+
+struct DesktopUpdateState: Equatable {
+    var phase = "idle"
+    var detail = ""
+    var original = ""
+    var cached = ""
+    var previous = ""
+    var latest = ""
+    var done = 0
+    var total = 0
+    var busy: Bool { ["checking", "downloading", "verifying"].contains(phase) }
+
+    init(_ value: [String: Any]? = nil) {
+        guard let value else { return }
+        phase = value["phase"] as? String ?? "idle"
+        detail = value["detail"] as? String ?? ""
+        original = value["original"] as? String ?? ""
+        cached = value["cached"] as? String ?? ""
+        previous = value["previous"] as? String ?? ""
+        latest = value["latest"] as? String ?? ""
+        done = value["done"] as? Int ?? 0
+        total = value["total"] as? Int ?? 0
+    }
+}
+
+struct CheckTimes: Equatable {
+    let checked: Date?
+    let due: Date?
+    init(_ fields: [String: Any]? = nil) {
+        checked = (fields?["checked"] as? Double).map { Date(timeIntervalSince1970: $0) }
+        due = (fields?["due"] as? Double).flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
+    }
+}
+
+struct RateSample {
+    let stamp: TimeInterval
+    let incoming: Double
+    let outgoing: Double
+}
+
+// Keep only one minute of real counter deltas in memory. A sleep, counter
+// reset, or newly opened gate starts a fresh trace with no invented history.
+struct TrafficWindow {
+    private var last: (time: TimeInterval, down: Int, up: Int)?
+    private(set) var samples: [RateSample] = []
+    mutating func record(time: TimeInterval, down: Int, up: Int) {
+        defer { last = (time, down, up) }
+        guard let old = last, down >= old.down, up >= old.up,
+              (0.1...3.0).contains(time - old.time) else {
+            samples.removeAll(keepingCapacity: true)
+            return
+        }
+        samples.append(RateSample(stamp: time, incoming: Double(down - old.down) / (time - old.time),
+                                  outgoing: Double(up - old.up) / (time - old.time)))
+        samples.removeAll { time - $0.stamp > 60 }
+    }
+}
+
 @MainActor final class GuardModel: ObservableObject {
     @Published var ready = false
     @Published var manual = false
     @Published var firewall = false
     @Published var auditedProcesses = 0
+    @Published var outsideClaude = -1
+    @Published var santaEnabled = false
+    @Published var santaOK = false
+    @Published var santaDetail = "等待核验启动规则"
+    @Published var updateDetail = ""
+    @Published var updateOK = false
+    @Published var desktopUpdate = DesktopUpdateState()
+    @Published var monitorUpdate = DesktopUpdateState()
+    @Published var desktopTimes = CheckTimes()
+    @Published var monitorTimes = CheckTimes()
+    @Published var interval = 24 {
+        didSet {
+            UserDefaults.standard.set(interval, forKey: "ReleaseCheckHours")
+            send("update-interval", target: String(interval))
+        }
+    }
+    @Published var traffic = TrafficWindow()
+    var canCheck: Bool { ready && firewall && santaOK && !authorizing && !fatal }
+    var updateCount: Int { [desktopUpdate, monitorUpdate].filter { $0.phase == "available" }.count }
+    var updateBusy: Bool { desktopUpdate.busy || monitorUpdate.busy }
+    @Published var monitoring = MonitoringState()
+    var scopeWarning: String? {
+        if outsideClaude < 0 { return "尚未核实外部启动的 Claude 进程" }
+        if outsideClaude > 0 { return "发现 \(outsideClaude) 个 Claude 进程未受网关保护，请保存工作并从保护入口重新打开" }
+        if santaEnabled && !santaOK { return santaDetail }
+        if monitoring.other > 0 { return "连接抽查发现非网关对端，请核实连接来源和方向" }
+        if monitoring.state == "warning" { return monitoring.dns + "，请在「Claude 检测」中复核" }
+        return nil
+    }
     @Published var tun = false
     @Published var tunDevice = ""
     @Published var tunReason = "等待确认 Clash TUN 状态"
@@ -21,6 +139,16 @@ struct VPNCheckRow: Identifiable, Equatable {
     @Published var fatal = false
     @Published var authorizing = false
     @Published var claude = false
+    @Published var codeAvailable = false
+    @Published var codeSessions = 0
+    @Published var codeEntry = "guard"
+    var codeSubtitle: String {
+        switch codeEntry {
+        case "claude": return "本机命令  claude"
+        case "changed": return "入口已变化，请用 claude-guard"
+        default: return "终端命令  claude-guard"
+        }
+    }
     @Published var chrome = false
     @Published var chromium = false
     @Published var managed = false
@@ -54,10 +182,12 @@ struct VPNCheckRow: Identifiable, Equatable {
     var showConsole: (() -> Void)?
 
     init() {
+        if let hours = UserDefaults.standard.object(forKey: "ReleaseCheckHours") as? Int,
+           [0, 6, 24, 168].contains(hours) { interval = hours }
         checks.showProtection = { [weak self] in self?.selectedPage = .protection }
         if let i = CommandLine.arguments.firstIndex(of: "--launch"), CommandLine.arguments.count > i + 1 {
             let target = CommandLine.arguments[i + 1]
-            if bundleIDs[target] != nil { pendingTarget = target }
+            if target == "code" || bundleIDs[target] != nil { pendingTarget = target }
         }
     }
 
@@ -81,16 +211,24 @@ struct VPNCheckRow: Identifiable, Equatable {
             Task { @MainActor in
                 guard let self else { return }
                 self.ready = false
+                if !self.fatal { self.reason = "网关已关闭 · 受保护应用保持断网" }
                 self.fatal = true
-                if self.reason.isEmpty || self.reason.contains("代理正常") {
-                    self.reason = "网关已关闭 · 受保护应用保持断网"
-                }
+                self.authorizing = false
+                self.monitoring = MonitoringState()
+                self.desktopUpdate = DesktopUpdateState()
+                self.firewall = false
+                self.vpnReady = false
             }
         }
         do {
             try p.run()
             process = p
-            if CommandLine.arguments.contains("--authorize") { send("authorize") }
+            send("update-interval", target: String(interval))
+            if CommandLine.arguments.contains("--enable-santa") { send("santa") }
+            else if CommandLine.arguments.contains("--authorize") ||
+                        (UserDefaults.standard.object(forKey: "AutoProtectOnLaunch") as? Bool ?? true) {
+                send("authorize", target: pendingTarget == "chromium" ? pendingTarget : nil)
+            }
         }
         catch { reason = error.localizedDescription; fatal = true }
     }
@@ -107,17 +245,33 @@ struct VPNCheckRow: Identifiable, Equatable {
             guard let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             switch d["event"] as? String {
             case "status":
+                update(\.monitoring, MonitoringState(d["monitoring"] as? [String: Any]))
                 update(\.ready, d["ready"] as? Bool ?? false)
                 update(\.manual, d["manual"] as? Bool ?? false)
                 update(\.firewall, d["firewall"] as? Bool ?? false)
                 update(\.auditedProcesses, d["audited_processes"] as? Int ?? 0)
+                let santa = d["santa"] as? [String: Any]
+                update(\.santaOK, santa?["ok"] as? Bool ?? false)
+                update(\.santaEnabled, santa?["enabled"] as? Bool ?? false)
+                update(\.santaDetail, santa?["detail"] as? String ?? "尚未接入 Santa")
+                let review = d["claude_updates"] as? [String: Any]
+                update(\.updateDetail, review?["detail"] as? String ?? "")
+                update(\.updateOK, review?["ok"] as? Bool ?? false)
+                update(\.desktopUpdate, DesktopUpdateState(d["desktop_update"] as? [String: Any]))
+                update(\.monitorUpdate, DesktopUpdateState(d["monitor_update"] as? [String: Any]))
+                let schedule = d["check_schedule"] as? [String: [String: Any]]
+                update(\.desktopTimes, CheckTimes(schedule?["desktop"]))
+                update(\.monitorTimes, CheckTimes(schedule?["monitor"]))
+                update(\.outsideClaude, d["outside_claude"] as? Int ?? -1)
                 update(\.tun, d["tun"] as? Bool ?? false)
                 update(\.tunDevice, d["tun_device"] as? String ?? "")
                 update(\.tunReason, d["tun_reason"] as? String ?? "无法确认 Clash TUN 状态")
                 update(\.managed, d["managed"] as? Bool ?? false)
-                if authorizing && firewall && (!chromiumInstalled || managed) { authorizing = false }
                 update(\.reason, d["reason"] as? String ?? "等待状态")
                 update(\.claude, d["claude"] as? Bool ?? false)
+                update(\.codeAvailable, d["code_available"] as? Bool ?? false)
+                update(\.codeSessions, d["code_sessions"] as? Int ?? 0)
+                update(\.codeEntry, d["code_entry"] as? String ?? "guard")
                 update(\.chrome, d["chrome"] as? Bool ?? false)
                 update(\.chromium, d["chromium"] as? Bool ?? false)
                 claudePID = Int32(d["claude_pid"] as? Int ?? 0)
@@ -128,6 +282,7 @@ struct VPNCheckRow: Identifiable, Equatable {
                 update(\.connections, d["connections"] as? Int ?? 0)
                 update(\.upload, d["upload"] as? Int ?? 0)
                 update(\.download, d["download"] as? Int ?? 0)
+                traffic.record(time: Date.timeIntervalSinceReferenceDate, down: download, up: upload)
                 update(\.port, d["port"] as? Int ?? 0)
                 update(\.vpnReady, d["vpn"] as? Bool ?? false)
                 if let report = d["vpn_result"] as? [String: Any] {
@@ -143,10 +298,11 @@ struct VPNCheckRow: Identifiable, Equatable {
                 processPendingLaunch()
             case "error", "info":
                 update(\.message, d["message"] as? String ?? "")
+                if d["authorized"] as? Bool == true { authorizing = false }
                 if d["event"] as? String == "error" { authorizing = false; pendingTarget = nil }
             case "fatal":
                 reason = d["message"] as? String ?? "网关启动失败"
-                fatal = true; ready = false
+                fatal = true; ready = false; authorizing = false
             default: break
             }
         }
@@ -158,23 +314,72 @@ struct VPNCheckRow: Identifiable, Equatable {
 
         guard url.scheme == "clashforclaude", url.host == "launch", url.query == nil,
               url.fragment == nil, url.path.hasPrefix("/") else { return }
-        requestLaunch(String(url.path.dropFirst()))
+        let target = String(url.path.dropFirst())
+        if bundleIDs[target] != nil { requestLaunch(target) }
     }
 
     func requestLaunch(_ target: String) {
-        guard bundleIDs[target] != nil else { return }
+        guard target == "code" || bundleIDs[target] != nil else { return }
         pendingTarget = target
         start()
+        if target == "code", firewall, !codeAvailable, !authorizing {
+            send("authorize")
+            return
+        }
         processPendingLaunch()
     }
 
     private func processPendingLaunch() {
-        guard let target = pendingTarget, let expected = bundleIDs[target], !fatal else { return }
+        guard let target = pendingTarget, !fatal else { return }
+        if target == "code" {
+            guard !authorizing else { return }
+            if !firewall || (chromiumInstalled && !managed) {
+                send("authorize")
+                return
+            }
+            guard ready else {
+                message = manual ? "请先解除手动断网" : "等待隔离、代理和 VPN 检测通过"
+                return
+            }
+            pendingTarget = nil
+            guard codeAvailable else {
+                message = "Claude Code 启动器尚未就绪，请重新启用系统保护"
+                return
+            }
+            guard let command = Bundle.main.url(forResource: "Claude Code", withExtension: "command"),
+                  let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
+            else { message = "找不到 Claude Code 启动器或系统终端"; return }
+            NSWorkspace.shared.open([command], withApplicationAt: terminal, configuration: .init()) { _, error in
+                if error != nil {
+                    Task { @MainActor in self.message = "无法打开系统终端，请在项目目录运行 claude-guard" }
+                }
+            }
+            return
+        }
+        guard let expected = bundleIDs[target] else { return }
         let pid = target == "claude" ? claudePID : (target == "chrome" ? chromePID : chromiumPID)
         if pid > 0, (!chromiumInstalled || (managed && firewall)),
            let app = NSRunningApplication(processIdentifier: pid) {
             if app.bundleIdentifier == expected {
                 pendingTarget = nil
+                if app.isHidden { app.unhide() }
+                if target == "claude" {
+                    // Electron stays alive when its last window closes. Activation
+                    // alone cannot recreate a window. Address the verified PID,
+                    // never the bundle ID (it can resolve to an unmanaged copy).
+                    let event = NSAppleEventDescriptor(
+                        eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
+                        targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+                        returnID: AEReturnID(kAutoGenerateReturnID),
+                        transactionID: AETransactionID(kAnyTransactionID))
+                    do {
+                        _ = try event.sendEvent(options: [.noReply, .neverInteract], timeout: 2)
+                    } catch {
+                        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                        message = "无法重新打开 Claude 窗口，请完全退出 Claude 再从保护入口启动。"
+                        return
+                    }
+                }
                 app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
                 message = "已切换到现有受保护实例"
                 return
@@ -192,17 +397,26 @@ struct VPNCheckRow: Identifiable, Equatable {
 
     func send(_ action: String, target: String? = nil) {
         guard process?.isRunning == true else { return }
-        if action == "authorize" { authorizing = true }
+        if action == "authorize" || action == "santa" {
+            guard !authorizing else { return }
+            authorizing = true
+        }
         var command = ["action": action]
         if let target { command["target"] = target }
         guard var data = try? JSONSerialization.data(withJSONObject: command) else { return }
         data.append(10)
         do { try input.fileHandleForWriting.write(contentsOf: data) }
-        catch { ready = false; message = "无法连接网关，受保护应用保持断网" }
+        catch { ready = false; authorizing = false; message = "无法连接网关，受保护应用保持断网" }
     }
 
     func openFullChecks() {
         selectedPage = .claude
+        showConsole?()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func openUpdates() {
+        selectedPage = .updates
         showConsole?()
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -212,131 +426,6 @@ struct VPNCheckRow: Identifiable, Equatable {
         send("quit")
         // Pipe EOF also closes the gate. Sandboxed applications cannot fall back to direct.
         try? input.fileHandleForWriting.close()
-    }
-}
-
-struct Dashboard: View {
-    @EnvironmentObject private var guardModel: GuardModel
-    private var stateColor: Color { guardModel.ready ? ConsoleTheme.accent : ConsoleTheme.warning }
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("保护状态").font(.system(size: 24, weight: .semibold))
-                    Text("管理应用出口与启动条件。").font(.system(size: 12)).foregroundStyle(ConsoleTheme.muted)
-                }.padding(.bottom, 4)
-
-                HStack(spacing: 14) {
-                    Circle().fill(stateColor).frame(width: 7, height: 7)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(guardModel.ready ? (guardModel.vpnRetrying ? "保护有效 · 出口查询重试中" : "所有必检均已通过") : (guardModel.fatal ? "网关未就绪" : (guardModel.firewall ? "受保护应用已断网" : "等待启用保护")))
-                            .font(.system(size: 14, weight: .semibold)).foregroundStyle(stateColor)
-                        Text(guardModel.reason).font(.system(size: 12)).foregroundStyle(ConsoleTheme.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if guardModel.firewall {
-                            Text("防火墙规则正常 · 持续核验 \(guardModel.auditedProcesses) 个受保护进程")
-                                .font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if !guardModel.firewall && !guardModel.fatal {
-                        Button(guardModel.authorizing ? "等待系统授权…" : "启用系统保护") { guardModel.send("authorize") }
-                            .buttonStyle(ConsoleButtonStyle(prominent: true)).disabled(guardModel.authorizing)
-                    } else if !guardModel.fatal {
-                        Button(guardModel.manual ? "重新检测" : "立即断网") { guardModel.send(guardModel.manual ? "resume" : "block") }
-                    }
-                }.consoleCard()
-
-                HStack {
-                    Text(guardModel.tunReason).font(.system(size: 12))
-                        .foregroundStyle(guardModel.tun ? ConsoleTheme.accent : ConsoleTheme.warning)
-                    Spacer()
-                    Text(guardModel.managed ? "单端口隔离" : "强制 TUN").font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted)
-                }.padding(.vertical, 2)
-
-                HStack(alignment: .top, spacing: 14) {
-                    appCard(title: "Claude", subtitle: "Dock 统一入口 · 原版桌面 App", active: guardModel.claude, target: "claude")
-                    appCard(title: "Clash Chrome", subtitle: "独立实例 · 保留浏览器资料", active: guardModel.chrome, target: "chrome")
-                    if guardModel.chromiumInstalled {
-                        appCard(title: "Clash Chromium", subtitle: "独立 Chromium 浏览器", active: guardModel.chromium, target: "chromium")
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text("启动前检查").font(.system(size: 14, weight: .semibold))
-                        Spacer()
-                        Text(guardModel.vpnReady ? (guardModel.vpnRetrying ? "上次验证有效 · 正在重试" : "5 / 5 通过") : "未通过则禁止启动")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(guardModel.vpnReady ? ConsoleTheme.accent : ConsoleTheme.warning)
-                    }
-                    Text(guardModel.vpnReason).font(.system(size: 12)).foregroundStyle(ConsoleTheme.muted)
-                    ForEach(guardModel.vpnChecks) { check in
-                        HStack(alignment: .top, spacing: 10) {
-                            Circle().fill(check.ok ? ConsoleTheme.accent : ConsoleTheme.warning)
-                                .frame(width: 5, height: 5).padding(.top, 5)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(check.title).font(.system(size: 12, weight: .medium))
-                                Text(check.detail).font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted).textSelection(.enabled)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    Text("启动前重新核验。出口查询暂时失败会在原有效期内重试；明确不安全、其他必检失败或重试用尽时阻断。")
-                        .font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted).lineSpacing(3)
-                }.consoleCard()
-
-                HStack(spacing: 0) {
-                    metric("Clash 入口", String(guardModel.upstream))
-                    metric("检测耗时", guardModel.latency > 0 ? "\(guardModel.latency) ms" : "—")
-                    metric("活动连接", String(guardModel.connections))
-                    metric("已转发", ByteCountFormatter.string(fromByteCount: Int64(guardModel.upload + guardModel.download), countStyle: .binary))
-                }.consoleCard()
-
-                DisclosureGroup("保护范围与恢复") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(guardModel.firewall ? "系统防火墙自检通过。" : "请先启用系统防火墙。")
-                        Text("经此入口启动的进程只允许连接本地网关。防火墙或代理检查失败时，网关断开受保护应用；保护检查恢复后自动联网。")
-                        Text("Dock 入口经过此控制台。Finder、命令行直接启动原版应用仍不受拦截；Cowork 和系统代发请求不在保护范围内。启用保护及启动应用时，macOS 会请求管理员授权。")
-                    }.font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted).lineSpacing(3)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
-                }.font(.system(size: 12, weight: .medium)).consoleCard()
-
-                if !guardModel.message.isEmpty {
-                    Text(guardModel.message).font(.system(size: 12)).foregroundStyle(ConsoleTheme.muted)
-                        .frame(maxWidth: .infinity, alignment: .leading).consoleCard()
-                }
-                HStack {
-                    Text(verbatim: guardModel.port > 0 ? "127.0.0.1:\(guardModel.port) → \(guardModel.managed ? "内置 Mihomo" : "Clash"):\(guardModel.upstream) → Internet" : "启动前默认阻断")
-                        .font(.system(size: 10, design: .monospaced)).foregroundStyle(ConsoleTheme.muted)
-                    Spacer()
-                    Button("查看日志") { NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/ClashForClaude")) }
-                }
-            }.frame(maxWidth: 1048).padding(26).frame(maxWidth: .infinity)
-        }.frame(minWidth: 720, minHeight: 620)
-            .background(ConsoleTheme.background).foregroundStyle(ConsoleTheme.text)
-            .buttonStyle(ConsoleButtonStyle())
-    }
-
-    private func appCard(title: String, subtitle: String, active: Bool, target: String) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(title).font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Text(active ? "保护中" : "未由网关启动").font(.system(size: 10))
-                    .foregroundStyle(active ? ConsoleTheme.accent : ConsoleTheme.muted)
-            }
-            Text(subtitle).font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted)
-            Button { guardModel.requestLaunch(target) } label: {
-                Text(active ? "切换到应用" : "保护并启动").frame(maxWidth: .infinity)
-            }.disabled(guardModel.fatal || guardModel.authorizing)
-        }.frame(maxWidth: .infinity, alignment: .leading).consoleCard()
-    }
-    private func metric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.system(size: 11)).foregroundStyle(ConsoleTheme.muted)
-            Text(value).font(.system(size: 16, weight: .semibold, design: .monospaced))
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -357,7 +446,7 @@ struct Dashboard: View {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) { model?.shutdown() }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { model?.showConsole?() }
+        model?.showConsole?()
         return true
     }
 }
@@ -366,9 +455,7 @@ struct MainConsole: View {
     @ObservedObject var model: GuardModel
     @Environment(\.openWindow) private var openWindow
     var body: some View {
-        ConsoleView(page: $model.selectedPage, checks: model.checks) {
-            Dashboard().environmentObject(model)
-        }.onAppear {
+        ConsoleView(model: model).onAppear {
             model.start()
             let action = openWindow
             model.showConsole = { action(id: "console") }
@@ -382,22 +469,33 @@ struct MainConsole: View {
     var body: some Scene {
         Window("Clash Monitor", id: "console") {
             MainConsole(model: model).onAppear { delegate.model = model }
-        }.defaultSize(width: 940, height: 840)
+        }.defaultSize(width: 1060, height: 720)
+            .windowStyle(.hiddenTitleBar)
             .commands {
                 CommandGroup(replacing: .newItem) {}
                 CommandGroup(after: .appInfo) {
+                    Button("检查软件更新…") {
+                        model.openUpdates()
+                        if model.canCheck && !model.updateBusy { model.send("check-updates") }
+                    }
+                    Divider()
                     Button("阻断受保护应用") { model.send("block") }.keyboardShortcut("k", modifiers: [.command, .shift])
                     Button("重新检测代理") { model.send("resume") }
                 }
             }
-        MenuBarExtra("Clash Monitor", systemImage: model.ready ? "checkmark.shield" : "network.slash") {
-            Text(model.ready ? "代理正常 · 防火墙保护已就绪" : "应用联网已阻断")
+        MenuBarExtra("Clash Monitor", systemImage: model.scopeWarning != nil ? "exclamationmark.shield" : (model.ready ? "checkmark.shield" : "network.slash")) {
+            Text(model.ready ? "代理正常 · 防火墙保护已就绪" : "受保护应用联网已阻断")
+            if let warning = model.scopeWarning { Text(warning) }
             Button("显示控制台") {
                 NSApplication.shared.activate(ignoringOtherApps: true)
                 model.showConsole?()
             }
+            Button(model.updateCount > 0 ? "软件更新 · \(model.updateCount) 个可用" : "软件更新") {
+                model.openUpdates()
+            }
             Divider()
             Button("打开 Claude") { model.requestLaunch("claude") }
+            Button("打开 Claude Code") { model.requestLaunch("code") }
             Button("打开 Clash Chrome") { model.requestLaunch("chrome") }
             if model.chromiumInstalled {
                 Button("打开 Clash Chromium") { model.requestLaunch("chromium") }

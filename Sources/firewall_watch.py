@@ -1,4 +1,4 @@
-"""Read-only session audit. The root worker only reports over an inherited socket."""
+"""Read-only PF audit with a separate, session-scoped Claude snapshot worker."""
 import asyncio
 from contextlib import closing
 import ctypes
@@ -7,6 +7,7 @@ import json
 import math
 import os
 import pathlib
+import pwd
 import secrets
 import select
 import socket
@@ -17,11 +18,22 @@ import time
 if __name__ == '__main__':
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from native_status import native
+import santa_policy
+import claude_updates
 
 INTERVAL = 0.75
 LEASE = 2.5
 RECHECK_LIMIT = 0.20
 EXIT_WAIT_LIMIT = 0.12
+
+# Keep these stages in sync with enum ps_result in status.c. They are
+# diagnostic only. The single positive result requests a pause, never access.
+PS_FAILURES = {
+    -1: '进程标识无效', -2: '进程路径已不可读', -3: '非系统 /bin/ps',
+    -4: '无法确认父进程', -5: 'Claude 两级父进程路径或身份不符',
+    -6: '无法再次读取进程', -7: '进程启动时间、父进程或身份变化',
+    -8: '两级父进程与原快照不一致',
+}
 
 
 def now():
@@ -137,7 +149,8 @@ class ProcessTree:
 
     def inspect(self):
         if native is not None:
-            return self.check_records(native.processes())
+            rows, evidence = native.audit_processes(self.uid, self.gid)
+            return self.check_records(rows, evidence)
         rows = subprocess.check_output(
             ['/bin/ps', '-axww', '-o', 'pid=,ppid=,uid=,ruid=,gid=,rgid=,stat=,lstart='],
             text=True, timeout=1, env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'})
@@ -159,9 +172,11 @@ class ProcessTree:
             pid, parent, uid, ruid, gid, rgid = map(int, fields[:6])
             yield pid, parent, uid, ruid, gid, rgid, fields[7]
 
-    def check_records(self, rows):
+    def check_records(self, rows, evidence=None):
         processes, children, pending = {}, {}, []
         for pid, parent, uid, ruid, gid, rgid, born in rows:
+            if pid in processes:
+                raise ValueError('进程身份快照含重复 PID')
             processes[pid] = (born, parent, uid, ruid, gid, rgid)
             children.setdefault(parent, []).append(pid)
             if self.gid in (gid, rgid) or self.known.get(pid) == born:
@@ -184,13 +199,22 @@ class ProcessTree:
         if failures:
             pid = failures[0]
             born, parent, uid, ruid, gid, rgid = processes[pid]
-            reason = f'受保护进程身份异常 pid={pid} uid={uid}/{ruid} gid={gid}/{rgid}'
-            if (len(failures) == 1 and not children.get(pid) and parent in tracked
-                    and (uid, ruid, gid, rgid) == (0, self.uid, self.gid, self.gid)
-                    and native is not None and type(born) is int
-                    and native.confirm_ps(pid, born, parent, self.uid, self.gid)):
-                raise RecheckPS(reason, pid)
-            raise ValueError(reason)
+            reason = f'受保护进程身份异常 pid={pid} uid={uid}/{ruid} gid={gid}/{rgid} ppid={parent}'
+            if len(failures) != 1:
+                raise ValueError(f'{reason} · 同时出现 {len(failures)} 个异常进程')
+            if (uid, ruid, gid, rgid) != (0, self.uid, self.gid, self.gid):
+                raise ValueError(reason + ' · 用户或专用组不符')
+            if children.get(pid) or parent not in tracked:
+                raise ValueError(reason + ' · 存在下级进程或父进程不在保护范围')
+            if native is None or type(born) is not int or born <= 0:
+                raise ValueError(reason + ' · 缺少原生身份核验')
+            if evidence is None:
+                status = native.confirm_ps(pid, born, parent, self.uid, self.gid)
+            else:
+                status = evidence.get((pid, parent, uid, ruid, gid, rgid, born))
+            if status != 1:
+                raise ValueError(reason + ' · ' + PS_FAILURES.get(status, '缺少当前快照的系统 ps 证据'))
+            raise RecheckPS(reason + ' · 已核实 Claude 辅助程序调用系统 ps', pid)
         return len(tracked)
 
 
@@ -211,6 +235,11 @@ def start(uid, owner, token, expected):
 
 def serve(channel, uid, expected):
     tree = ProcessTree(uid, 60000 + uid)
+    santa = santa_policy.Auditor(uid)
+    updates = None
+    if os.geteuid() == 0 and santa_policy.configured(uid):
+        updates = claude_updates.Monitor(uid, pathlib.Path(pwd.getpwuid(uid).pw_dir))
+        updates.start()
     channel.settimeout(LEASE)
     rechecking = False
     while True:
@@ -218,12 +247,19 @@ def serve(channel, uid, expected):
         try:
             verify(f'com.apple/clashforclaude-{uid}', expected)
             sample = dict(ok=True, count=tree.inspect())
+            if rechecking and recheck_pid in tree.known:
+                raise ValueError(f'系统 ps 复核时原进程仍在保护组中 pid={recheck_pid}')
         except RecheckPS as e:
             recheck_pid = e.pid
             reason = f'{e} · 系统 ps 复核仍异常' if rechecking else str(e)
             sample = dict(ok=False, reason=reason, recheck_ps=not rechecking)
         except (ValueError, OSError, subprocess.SubprocessError) as e:
             sample = dict(ok=False, reason=str(e)[:250])
+        sample['santa'] = santa.sample()
+        if updates:
+            valid_policy = sample['ok'] and (sample['santa'] or {}).get('ok')
+            updates.lease = time.monotonic() + LEASE if valid_policy else 0
+            sample['updates'] = updates.result
         sample['checked'] = started
         channel.sendall(json.dumps(sample).encode() + b'\n')
         rechecking = sample.get('recheck_ps', False)

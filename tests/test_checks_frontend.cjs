@@ -40,5 +40,19 @@ function harness() {
     assert.equal(JSON.stringify(c.state.history),JSON.stringify({a:[200],b:[201]}));assert.equal(c.coffeeRunning,false);
     assert.match(elements.get('coffeeProgress').textContent,/2 \/ 2/);assert.ok(c.state.lastRun>100);
   }
-  console.log('Frontend regression checks: 3 passed');
+  {
+    const c=vm.createContext({});
+    vm.runInContext(source.slice(source.indexOf('function validIP('),source.indexOf('async function runClaude(')),c);
+    const noResolver=c.parseDNS('dns-fastly',JSON.stringify({dns_resolver_info:{ip:'not found'},client_ip_info:{ip:'1.1.1.1'}}));
+    assert.equal(noResolver.length,0,'never use a client IP as DNS evidence');
+    const rows=new Map([['8.8.8.8',{cc:'US'}]]);
+    const keys=new Set(['dns-surfshark','dns-v4','dns-v6','dns-v6']);
+    const coverage=c.dnsCoverage(rows,keys);
+    assert.equal(coverage.tone,'amber');assert.equal(coverage.missing,'Fastly');
+    assert.match(coverage.label,/1 个解析器 · 3\/4/);
+    keys.add('dns-fastly');
+    assert.equal(c.dnsCoverage(rows,keys).tone,'green');
+    rows.set('8.8.8.8',{cc:'CN'});assert.equal(c.dnsCoverage(rows,keys).tone,'red');
+  }
+  console.log('Frontend regression checks: 4 passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

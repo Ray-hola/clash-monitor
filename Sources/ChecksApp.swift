@@ -96,7 +96,7 @@ import WebKit
         configuration.websiteDataStore = .default() // Fixed persistent store; never clear on TUN changes.
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.underPageBackgroundColor = NSColor(red: 17/255.0, green: 22/255.0, blue: 26/255.0, alpha: 1)
+        webView.underPageBackgroundColor = NSColor.windowBackgroundColor
         super.init()
         configuration.userContentController.add(self, name: "cfc")
         webView.navigationDelegate = self; webView.uiDelegate = self

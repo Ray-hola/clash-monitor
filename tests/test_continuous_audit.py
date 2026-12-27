@@ -83,6 +83,27 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(samples[1]['ok'], allowed)
             self.assertFalse(samples[1].get('recheck_ps'))
 
+    def test_ps_still_present_after_uid_change_cannot_resume(self):
+        import json
+        from unittest.mock import Mock
+        wire = Mock()
+        parent = (12, 1, 501, 501, 60501, 60501, 10)
+        child = (13, 12, 0, 501, 60501, 60501, 11)
+        restored = (13, 12, 501, 501, 60501, 60501, 11)
+        with patch('firewall_watch.native') as native, patch('firewall_watch.verify') as verify, \
+             patch('firewall_watch.wait_for_exit'), patch('firewall_watch.santa_policy.Auditor'), \
+             patch('firewall_watch.time.sleep', side_effect=InterruptedError):
+            native.audit_processes.side_effect = [([parent, child], {child: 1}), ([parent, restored], {})]
+            audit.santa_policy.Auditor.return_value.sample.return_value = None
+            with self.assertRaises(InterruptedError):
+                audit.serve(wire, 501, [])
+        first, second = [json.loads(call.args[0]) for call in wire.sendall.call_args_list]
+        self.assertEqual(verify.call_count, 2)
+        self.assertTrue(first['recheck_ps'])
+        self.assertFalse(second['ok'])
+        self.assertFalse(second.get('recheck_ps'))
+        self.assertIn('原进程仍在', second['reason'])
+
     def test_pf_status_parent_and_local_policy_all_required(self):
         from types import SimpleNamespace
         base = ['Status: Enabled', 'anchor "com.apple/*" all', 'expected']
@@ -240,6 +261,16 @@ class StreamAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(extra[0].readexactly(3), 1), b'new')
         extra[1].close()
         await extra[1].wait_closed()
+
+    async def test_expired_initial_ps_never_starts_another_budget(self):
+        self.app.audit_stamp = audit.now() - 1
+        self.app.audit_sample(dict(ok=False, reason='ps', recheck_ps=True,
+                                   checked=audit.now() - audit.RECHECK_LIMIT - .001))
+        self.assertIn('首轮采样已超过复核时限', self.gate.last_reason)
+        self.assertFalse(self.gate.permitted())
+        self.assertIsNone(self.gate.audit_pause)
+        self.assertEqual(await asyncio.wait_for(self.stream[0].read(1), 1), b'')
+        await self.roundtrip(self.other)
 
     async def test_ps_recheck_stall_is_bounded_and_drops_queued_data(self):
         self.pause()

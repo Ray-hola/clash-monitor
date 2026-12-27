@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import pwd
+import re
 import select
 import socket
 import socketserver
@@ -248,10 +249,13 @@ def app_arguments(account, port, target, profile=None):
         from guard import chromium_paths
         binary, dedicated_profile = chromium_paths(home)
     elif target == 'claude':
+        from claude_runtime import stage_desktop
         candidates = [pathlib.Path('/Applications/Claude.app/Contents/MacOS/Claude'),
                       home / 'Applications/Claude.app/Contents/MacOS/Claude',
                       home / 'Downloads/Claude.app/Contents/MacOS/Claude']
-        binary = next((p for p in candidates if p.is_file()), None)
+        installed = None if os.path.lexists(home / 'Library/Application Support/ClashForClaude/DesktopUpdates/current') else next(
+            (p for p in candidates if p.is_file()), None)
+        binary = stage_desktop(installed)
     else:
         raise ValueError('未知应用')
     if binary is None or not binary.is_file():
@@ -294,6 +298,9 @@ def exec_application(account, gid, port, target, status_fd):
         env = vpn_check.application_environment(os.environ, port)
         os.chdir(account.pw_dir)
         os.set_inheritable(status_fd, False)  # EOF proves exec, rather than fork alone.
+        if target == 'claude':
+            from desktop_update import version
+            os.write(status_fd, ('desktop=' + version(binary.parents[2]) + '\n').encode('ascii'))
         os.execve(binary, args, env)
     except Exception as e:
         os.write(status_fd, str(e).encode()[:1000])
@@ -314,15 +321,11 @@ def launch(account, gid, port, target):
             start_new_session=True)
         os.close(write_fd)
         write_fd = None
-        if not select.select([read_fd], [], [], 8)[0]:
-            raise RuntimeError('应用执行确认超时')
-        error = os.read(read_fd, 1024)
-        if error:
-            raise RuntimeError(error.decode(errors='replace'))
+        desktop_version = exec_status(read_fd, target)
         time.sleep(0.7)
         if p.poll() is not None:
             raise RuntimeError('应用执行后立即退出，请检查 applications.log')
-        return dict(pid=p.pid, vpn=preflight['vpn'])
+        return dict(pid=p.pid, vpn=preflight['vpn'], desktop_version=desktop_version)
     except Exception:
         if p and p.poll() is None:
             p.terminate()
@@ -331,6 +334,27 @@ def launch(account, gid, port, target):
         os.close(read_fd)
         if write_fd is not None:
             os.close(write_fd)
+
+
+def exec_status(fd, target):
+    # A version line alone does not prove exec. Always wait for close-on-exec
+    # EOF and reject any subsequent execve error, including a split write.
+    deadline = time.monotonic() + (45 if target == 'claude' else 8)
+    data = b''
+    while len(data) < 1200:
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise RuntimeError('应用执行确认超时')
+        block = os.read(fd, 1200 - len(data))
+        if not block:
+            if target == 'claude':
+                match = re.fullmatch(rb'desktop=([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})\n', data)
+                if match:
+                    return match[1].decode('ascii')
+            elif not data:
+                return None
+            break
+        data += block
+    raise RuntimeError(data.decode(errors='replace') or '无法确认桌面版启动结果')
 
 
 def smoke_chrome(account, gid, port):
@@ -419,7 +443,7 @@ def selftest(account, gid, anchor):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['prepare', 'launch', 'verify', 'selftest', '_probe', '_exec', '_smoke', '_vpn'])
+    parser.add_argument('action', choices=['prepare', 'launch', 'verify', 'selftest', '_probe', '_exec', '_smoke', '_vpn', '_code'])
     parser.add_argument('--uid', type=int, required=True)
     parser.add_argument('--port', type=int, default=1)
     parser.add_argument('--blocked-port', type=int)
@@ -428,6 +452,7 @@ def main():
     parser.add_argument('--status-fd', type=int)
     parser.add_argument('--gateway-pid', type=int)
     parser.add_argument('--watch-token')
+    parser.add_argument('--enable-santa', action='store_true')
     parser.add_argument('--verify-isolation', action='store_true')
     args = parser.parse_args()
     if os.geteuid() != 0 or not 500 <= args.uid < 2500:
@@ -462,6 +487,13 @@ def main():
         except Exception:
             report = vpn_check.failure('无法确认实际 TUN 或专用代理路径，拒绝启动')
         result = dict(ok=report.get('ok') is True, vpn=report, error=report['reason'])
+    elif args.action == '_code':
+        drop_identity(account, gid)
+        require_login_session()
+        # Never accept terminal input, arguments or credentials as an administrator.
+        from claude_cli import serve
+        serve(args.gateway_pid, args.port)
+        return
     elif args.action == '_probe':
         result = probe_identity(account, gid, args.port)
     elif args.action == '_exec':
@@ -486,10 +518,25 @@ def main():
                                                f'com.apple/clashforclaude-selftest-{args.uid}')
                 firewall_watch.verify(anchor, baseline)
                 result['isolation']['production_unchanged'] = True
+            import santa_policy
+            if args.action == 'prepare' and args.enable_santa:
+                result['santa'] = santa_policy.install(args.uid)
+            elif args.action == 'launch' and args.target == 'claude' and santa_policy.configured(args.uid):
+                result['santa'] = santa_policy.audit(args.uid)
+                # Bootstrap a cache that has not been bound yet. An existing
+                # enrollment is maintained asynchronously, even mid-download.
+                if not (santa_policy.root(args.uid) / 'desktop-code').exists():
+                    import claude_published
+                    claude_published.prepare(args.uid, pathlib.Path(account.pw_dir))
             if args.action == 'prepare' and args.target == 'chromium':
                 start_for_gateway(args.uid, args.gateway_pid)
             if args.action == 'prepare' and args.watch_token:
                 firewall_watch.start(args.uid, args.gateway_pid, args.watch_token, baseline)
+                # The gateway pins this PID and checks its effective group on registration.
+                launcher = subprocess.Popen(child_args('_code', account, gid, args.port) +
+                    ['--gateway-pid', str(args.gateway_pid)], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                result['code_pid'] = launcher.pid
             elif args.action == 'launch':
                 result.update(launch(account, gid, args.port, args.target))
             elif args.action == 'verify':

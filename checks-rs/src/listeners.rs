@@ -1,6 +1,7 @@
 //! Cache only parsed listener fields. Every check still validates the live proxy graph.
 use crate::net::Result;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
     io::Read,
@@ -122,15 +123,23 @@ pub struct Snapshot {
     watch: Option<vnode::Watch>,
     _file: File,
     stamp: Stamp,
+    digest: [u8; 32],
     managed: bool,
     pub entries: Value,
 }
 
 impl Snapshot {
+    fn unchanged(&self, path: &Path) -> Result<bool> {
+        Ok(
+            self.stamp == stamp(fs::metadata(path).map_err(|_| UNREADABLE)?)?
+                && !self.watch.as_ref().is_some_and(|w| !w.unchanged()),
+        )
+    }
+
     pub fn verify(&self, path: &Path) -> Result<()> {
-        if self.stamp != stamp(fs::metadata(path).map_err(|_| UNREADABLE)?)?
-            || self.watch.as_ref().is_some_and(|w| !w.unchanged())
-        {
+        // An identical replacement during the live controller request is safe
+        // only after re-reading the whole profile under a new file watch.
+        if !self.unchanged(path)? && load(path, self.managed)?.digest != self.digest {
             return Err(CHANGED.into());
         }
         Ok(())
@@ -140,12 +149,26 @@ impl Snapshot {
 pub fn load(path: &Path, managed: bool) -> Result<Arc<Snapshot>> {
     let mut cache = CACHE.lock().map_err(|_| "无法确认入口配置状态")?;
     if let Some(previous) = cache.as_ref() {
-        if previous.managed == managed && previous.watch.is_some() && previous.verify(path).is_ok()
-        {
+        if previous.managed == managed && previous.watch.is_some() && previous.unchanged(path)? {
             return Ok(Arc::clone(previous));
         }
     }
     *cache = None;
+    let mut snapshot = read_snapshot(path, managed)?;
+    if !snapshot.unchanged(path)? {
+        let next = read_snapshot(path, managed)?;
+        if next.digest != snapshot.digest || !next.unchanged(path)? {
+            return Err(CHANGED.into());
+        }
+        snapshot = next;
+    }
+    if snapshot.watch.is_some() {
+        *cache = Some(snapshot.clone());
+    }
+    Ok(snapshot)
+}
+
+fn read_snapshot(path: &Path, managed: bool) -> Result<Arc<Snapshot>> {
     let file = File::open(path).map_err(|_| UNREADABLE)?;
     let watch = vnode::Watch::new(&file);
     let initial = stamp(file.metadata().map_err(|_| UNREADABLE)?)?;
@@ -180,18 +203,14 @@ pub fn load(path: &Path, managed: bool) -> Result<Arc<Snapshot>> {
             })
             .collect(),
     );
-    let snapshot = Arc::new(Snapshot {
+    Ok(Arc::new(Snapshot {
         watch,
         _file: file,
         stamp: initial,
+        digest: Sha256::digest(&data).into(),
         managed,
         entries,
-    });
-    snapshot.verify(path)?;
-    if snapshot.watch.is_some() {
-        *cache = Some(snapshot.clone());
-    }
-    Ok(snapshot)
+    }))
 }
 
 #[cfg(test)]
@@ -200,6 +219,26 @@ mod tests {
     use crate::net;
     use serde_json::json;
     const GOOD: &str = "listeners:\n  - {port: 7893, type: mixed, listen: 127.0.0.1, proxy: node, password: unused}\n";
+
+    #[test]
+    fn identical_rewrite_preserves_result_but_same_listener_new_endpoint_revokes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let config = format!("{GOOD}proxies: [{{name: node, server: a.example}}]\n");
+        fs::write(&path, &config).unwrap();
+        let first = load(&path, false).unwrap();
+        fs::write(&path, &config).unwrap();
+        first.verify(&path).unwrap();
+        let next = dir.path().join("replacement");
+        fs::write(&next, &config).unwrap();
+        fs::rename(next, &path).unwrap();
+        first.verify(&path).unwrap();
+        fs::write(&path, config.replace("a.example", "b.example")).unwrap();
+        assert!(first.verify(&path).is_err());
+        let changed = load(&path, false).unwrap();
+        assert_eq!(changed.entries, first.entries);
+        assert_ne!(changed.digest, first.digest);
+    }
 
     #[test]
     fn changes_revoke_cached_entries_and_old_results() {

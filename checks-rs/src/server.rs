@@ -10,6 +10,7 @@ use tokio::{
 const TARGETS: &str = include_str!("../../Sources/ChecksWeb/targets.json");
 const CACHE_KEYS: [&str; 3] = ["cfc-checks-page", "cfc-checks-theme", "cfc-checks-results"];
 const CACHE_LIMIT: usize = 1048576;
+pub(crate) const DNS_KEYS: [&str; 4] = ["dns-fastly", "dns-surfshark", "dns-v4", "dns-v6"];
 fn emit(value: Value) {
     println!("{value}");
 }
@@ -73,7 +74,7 @@ fn cache_write(value: &Value) -> net::Result<()> {
     }
     Ok(result?)
 }
-fn probe_url(key: &str) -> net::Result<(String, bool)> {
+pub(crate) fn probe_url(key: &str) -> net::Result<(String, bool)> {
     let targets: Vec<Value> = serde_json::from_str(TARGETS).map_err(|_| "检测地址目录无效")?;
     if let Some(target) = targets.iter().find(|t| t["id"] == key) {
         return Ok((target["url"].as_str().ok_or("检测地址缺失")?.into(), false));
@@ -84,11 +85,24 @@ fn probe_url(key: &str) -> net::Result<(String, bool)> {
         _ => (),
     }
     // OS randomness; no external service or direct DNS request from the page.
-    let mut bytes = [0u8; 8];
+    let mut bytes = [0u8; 12];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
         .map_err(|_| "无法生成检测标识")?;
-    let nonce = u64::from_ne_bytes(bytes);
+    // BrowserLeaks' public DNS page uses this restricted 12-character
+    // alphabet. A generic 16-digit hex prefix can fail before HTTP.
+    let label = if matches!(key, "dns-v4" | "dns-v6") {
+        const ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwyz0123456789";
+        bytes
+            .iter()
+            .map(|&b| ALPHABET[b as usize % ALPHABET.len()] as char)
+            .collect::<String>()
+    } else {
+        format!(
+            "{:016x}",
+            u64::from_ne_bytes(bytes[..8].try_into().unwrap())
+        )
+    };
     let suffix = match key {
         "dns-surfshark" => "ipv4.surfsharkdns.com/",
         "dns-fastly" => "u.fastly-analytics.com/debug_resolver",
@@ -96,7 +110,7 @@ fn probe_url(key: &str) -> net::Result<(String, bool)> {
         "dns-v6" => "dns6.browserleaks.net/",
         _ => return Err("不允许的检测地址".into()),
     };
-    Ok((format!("https://{nonce:016x}.{suffix}"), true))
+    Ok((format!("https://{label}.{suffix}"), true))
 }
 pub async fn run(fixed: u16) {
     let (tx, mut rx) = mpsc::channel(2);
@@ -128,6 +142,7 @@ pub async fn run(fixed: u16) {
     let mut epoch = 0u64;
     let mut cache = cache_load();
     let mut pooled_client = None;
+    let mut dns_client = None;
     let mut status =
         json!({"event":"status","ready":false,"port":0,"reason":"等待受保护网关","backend":"rust"});
     loop {
@@ -183,12 +198,16 @@ pub async fn run(fixed: u16) {
                     "probe" => {
                         let parent_current=shared.read().await.as_ref().is_some_and(|state|state.current()&&state.ready&&state.port==port);
                         if !ready || !parent_current || ids.len() >= 32 || ids.contains_key(id) {emit(reply(id,paused()));continue;}
-                        let Ok((url,body)) = probe_url(command["key"].as_str().unwrap_or("")) else {emit(reply(id,json!({"ok":false,"error":"不允许的检测地址"})));continue};
-                        if pooled_client.as_ref().is_none_or(|(cached,_)|*cached!=port) {
-                            let Ok(client)=net::client(port) else {emit(reply(id,paused()));continue};
-                            pooled_client=Some((port,client));
+                        let key = command["key"].as_str().unwrap_or("");
+                        let Ok((url,body)) = probe_url(key) else {emit(reply(id,json!({"ok":false,"error":"不允许的检测地址"})));continue};
+                        let resolver = DNS_KEYS.contains(&key);
+                        let pool_slot = if resolver { &mut dns_client } else { &mut pooled_client };
+                        if pool_slot.as_ref().is_none_or(|(cached,_)|*cached!=port) {
+                            let build = if resolver { net::resolver_client } else { net::client };
+                            let Ok(client)=build(port) else {emit(reply(id,paused()));continue};
+                            *pool_slot=Some((port,client));
                         }
-                        let client=pooled_client.as_ref().unwrap().1.clone();
+                        let client=pool_slot.as_ref().unwrap().1.clone();
                         let id = id.to_owned(); ids.insert(id.clone(), epoch);
                         let semaphore = pool.clone();
                         jobs.spawn(async move {
@@ -216,6 +235,36 @@ pub async fn run(fixed: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dns_probe_names_match_each_providers_format() {
+        for key in DNS_KEYS {
+            let (url, read_body) = probe_url(key).unwrap();
+            assert!(read_body);
+            let (label, suffix) = url
+                .strip_prefix("https://")
+                .unwrap()
+                .split_once('.')
+                .unwrap();
+            if matches!(key, "dns-v4" | "dns-v6") {
+                assert_eq!(label.len(), 12);
+                assert!(label
+                    .bytes()
+                    .all(|b| b"abcdefghijkmnopqrstuvwyz0123456789".contains(&b)));
+                assert_eq!(
+                    suffix,
+                    if key == "dns-v4" {
+                        "dns4.browserleaks.net/"
+                    } else {
+                        "dns6.browserleaks.net/"
+                    }
+                );
+            } else {
+                assert_eq!(label.len(), 16);
+                assert!(label.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+            assert_ne!(url, probe_url(key).unwrap().0);
+        }
+    }
     #[test]
     fn only_bundled_https_targets_are_allowed() {
         let values: Vec<Value> = serde_json::from_str(TARGETS).unwrap();

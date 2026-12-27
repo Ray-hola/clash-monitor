@@ -46,6 +46,15 @@ class StatusTests(unittest.TestCase):
                 child.wait()
             self.assertFalse(self.status.alive(child.pid, uid, gid, b'/bin/sleep'))
 
+    def test_outside_claude_identity_needs_both_team_and_identifier(self):
+        match = self.status.lib.cm_claude_identity
+        self.assertTrue(match(b'Q6L2SF6YDW', b'com.anthropic.claude-code'))
+        self.assertTrue(match(b'Q6L2SF6YDW', b'com.anthropic.claudefordesktop.helper'))
+        self.assertFalse(match(b'FAKE', b'com.anthropic.claude-code'))
+        self.assertFalse(match(b'Q6L2SF6YDW', b'other-app'))
+        outside = self.status.outside_claude(os.getuid(), 60000 + os.getuid())
+        self.assertNotIn(os.getpid(), outside)
+
     def test_snapshot_grows_and_reports_same_credentials_as_process(self):
         self.status.capacity = 8
         records = list(self.status.processes())
@@ -56,6 +65,69 @@ class StatusTests(unittest.TestCase):
         self.assertGreater(matches[0][6], 0)
         again = next(r for r in self.status.processes() if r[0] == os.getpid())
         self.assertEqual(matches[0][6], again[6])
+
+    def test_peer_snapshot_scopes_identity_and_ignores_listeners(self):
+        uid, gid = os.getuid(), os.getgid()
+        row = next(r for r in self.status.processes() if r[0] == os.getpid())
+        with patch.object(self.status, 'processes', return_value=[row]), socket.socket() as listener, \
+             socket.socket() as client, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+            listener.listen()
+            self.assertEqual(self.status.peers(uid, gid + 1, port)['processes'], 0)
+            initial = self.status.peers(uid, gid, port)
+            self.assertEqual(initial['gateway'], 0)
+            client.connect(listener.getsockname())
+            with listener.accept()[0]:
+                connected = self.status.peers(uid, gid, port)
+                self.assertEqual(connected['gateway'], 1)
+                self.assertEqual(connected['other'], initial['other'] + 1)
+                udp.connect(listener.getsockname())
+                self.assertEqual(self.status.peers(uid, gid, port)['other'], initial['other'] + 2)
+            with patch.object(self.status, 'processes', return_value=[(*row[:-1], row[-1] + 1)]):
+                self.assertEqual(self.status.peers(uid, gid, port)['partial'], 1)
+
+    def test_native_audit_snapshot_preserves_records_and_rejects_non_ps(self):
+        self.status.capacity = 8
+        records, evidence = self.status.audit_processes(os.getuid(), os.getgid())
+        row = next(r for r in records if r[0] == os.getpid())
+        self.assertEqual(row[1:6], (os.getppid(), os.geteuid(), os.getuid(), os.getegid(), os.getgid()))
+        self.assertNotIn(row, evidence)
+        self.assertFalse(self.status.confirm_ps(row[0], row[6], row[1], row[2], row[4]))
+
+    def test_snapshot_proof_is_bound_to_exact_process_and_keeps_full_tree_checks(self):
+        tree = firewall_watch.ProcessTree(501, 60501)
+        main = (7, 1, 501, 501, 60501, 60501, 1000)
+        parent = (8, 7, 501, 501, 60501, 60501, 1001)
+        ps = (9, 8, 0, 501, 60501, 60501, 1002)
+        rows = [main, parent, ps]
+        with patch('firewall_watch.native') as n:
+            # Simulate a process that exits between sampling and Python's walk.
+            n.confirm_ps.return_value = False
+            n.audit_processes.return_value = (rows, {ps: 1})
+            with self.assertRaises(firewall_watch.RecheckPS):
+                tree.inspect()
+            n.confirm_ps.assert_not_called()
+            # A late lookup cannot undo failure of this exact sample.
+            n.confirm_ps.return_value = True
+            for status in (*firewall_watch.PS_FAILURES, 0, 2, None):
+                with self.subTest(status=status), self.assertRaises(ValueError) as error:
+                    tree.check_records(rows, {ps: status})
+                self.assertNotIsInstance(error.exception, firewall_watch.RecheckPS)
+            for other in ([main, parent, (*ps[:-1], 1003)],
+                          [main, parent, (9, 7, *ps[2:])],
+                          rows + [(10, 9, 501, 501, 60501, 60501, 1003)],
+                          rows + [(10, 8, 0, 501, 60501, 60501, 1003)],
+                          rows + [ps]):
+                with self.subTest(other=other), self.assertRaises(ValueError) as error:
+                    tree.check_records(other, {ps: 1})
+                self.assertNotIsInstance(error.exception, firewall_watch.RecheckPS)
+            n.confirm_ps.assert_not_called()
+            n.audit_processes.return_value = (rows, {})
+            with self.assertRaisesRegex(ValueError, '缺少当前快照'):
+                tree.inspect()
+            n.audit_processes.return_value = ([main], {})
+            self.assertEqual(tree.inspect(), 1)
 
     def test_native_process_tree_and_orphaned_identity(self):
         tree = firewall_watch.ProcessTree(501, 60501)
