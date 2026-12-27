@@ -2,16 +2,25 @@
 
 适用于 Apple Silicon Mac，构建目标为 macOS 13 或更高版本。只在本机系统上做过运行检查，Santa 另有自己的系统版本要求。Clash Monitor 是独立项目，与 Anthropic、Santa 及 Clash Verge Rev 无隶属关系。
 
+## 如何选包
+
+| 使用场景 | 下载文件 | 对应清单与签名 |
+| --- | --- | --- |
+| 新 Mac 首次安装，推荐完整版 | 文件名以 `-Full.zip` 结尾，含 Santa 2026.11 官方安装包 | `SHA256SUMS-Full.txt` 和 `SHA256SUMS-Full.txt.sig` |
+| 已装 Santa 或兼容自动更新 | 文件名以 `-arm64.zip` 结尾，轻量版可按需下载 Santa | `SHA256SUMS.txt` 和 `SHA256SUMS.txt.sig` |
+
+两种包的网关和保护规则相同。完整版可以在代理尚未配置好时安装 Santa。联网前仍须通过防火墙和代理检查。
+
 ## 安装前
 
 - 程序使用本机临时签名（ad hoc），未使用 Developer ID，未通过 Apple 公证。macOS 可能阻止打开。请保留系统安全设置，遇到拦截时可审阅同一标签的源码并按 README 在本机构建。SHA-256 用于检查下载完整性，不能证明发布者身份。
 - 需要可用的 `/usr/bin/python3`（3.9 或更高版本，可通过 Xcode Command Line Tools 提供）、`/usr/bin/ruby` 和本机管理员授权。预构建包运行时无需 Cargo。
 - 先安装并配置 Clash Verge Rev。启用 TUN 和自动路由，准备唯一的本机 mixed 监听入口 `127.0.0.1:7893`，固定到已有的纯代理组。所有分支均须为代理路径，包含 DIRECT、GLOBAL、循环或未知路径会阻断。应用需要读取 Verge 的运行配置并访问本机 Verge 控制套接字。仅有同端口的普通 HTTP 代理无法通过检查。
-- 另行安装要保护的 Claude Desktop、Claude Code 原生程序或 Google Chrome。发布包不含这些应用、Santa、Mihomo、代理订阅或节点凭据。
+- 另行安装要保护的 Claude Desktop、Claude Code 原生程序或 Google Chrome。发布包不含这些应用、Mihomo、代理订阅或节点凭据。
 
 ## 安装与启动
 
-1. 从 [GitHub Releases](https://github.com/Ray-hola/clash-monitor/releases) 下载同一版本的 ZIP 和 `SHA256SUMS.txt`，放在同一空目录中。在该目录运行 `shasum -a 256 -c SHA256SUMS.txt`，核对文件名和 OK 结果。
+1. 从 [GitHub Releases](https://github.com/Ray-hola/clash-monitor/releases) 下载同一版本的 ZIP、对应清单和签名，放在同一空目录中。按本文末尾的步骤核对签名和文件摘要。
 2. 解压，把文件夹中的三个应用一起复制到**当前用户**的 `~/Applications/`。在 Finder 按 ⇧⌘G 输入这个路径。保留应用名称，两个辅助入口会按此路径找主程序。升级已有版本时请先保存工作，选择方便中断连接的时间退出旧网关，再整体替换。手动复制不会自动备份，旧版请先另存。
 3. 打开 **Clash Monitor**。首次打开主程序时跟随「设置向导」完成配置。管理员验证仅在 macOS 系统窗口进行。等待防火墙、TUN、代理和 VPN 必检通过。从控制台打开目标应用。已在外部启动的进程不能就地接管。
 4. **Claude Gateway** 是受保护的桌面启动入口，**Clash Monitor Checks** 打开诊断页。Claude Code 可从概览的「在终端启动」使用。标准安装会在安全且没有同名命令时自动创建 `~/.local/bin/claude-guard`。已有文件、不同目标的链接、重定向目录和其他人可写的目录均会保留。无需修改终端配置。
@@ -38,7 +47,7 @@
 
 ### 接入步骤
 
-1. 缺少 Santa 时，先启用系统保护，等待网关就绪，再在「设置向导」点「下载安装 Santa」。程序通过网关下载指定的官方包，核对 SHA-256、开发者身份与 macOS 安全评估，验证通过后打开系统安装器。请在系统窗口确认安装。网关无法就绪时可前往 [Santa 官方发布页](https://github.com/northpolesec/santa/releases/latest)。本机实测运行版本为 2026.10，向导已核验 2026.11 的安装包。
+1. 在完整版的「设置向导」点「安装随附的 Santa」。程序会核对 [Santa 2026.11 官方包](https://github.com/northpolesec/santa/releases/tag/2026.11) 的大小、SHA-256、开发者身份与 macOS 安全评估，通过后打开系统安装器。请在系统窗口确认安装。已装 Santa 时直接复查服务和权限。轻量版可点「启用保护并下载安装」或「下载安装 Santa」，等待网关就绪后通过受保护的连接获取同一安装包。手动断网不会自动解除。
 2. 在「系统设置 → 通用 → 登录项与扩展 → 端点安全扩展」启用 Santa，再到「隐私与安全性 → 完全磁盘访问权限」允许 **Santa Endpoint Security Extension**。无需为本项目额外启用 Santa 网络过滤。权限说明见 [Santa 官方文档](https://northpole.dev/deployment/profile-tcc/)。
 3. 保持本机 Monitor 模式。在 Clash Monitor 的「启动保护」点「接入 Santa」，确认规则核验通过。已有集中管理或冲突策略时请联系管理员，不要清空策略。
 
@@ -50,11 +59,11 @@ Santa 可观察整台 Mac 的进程启动，本地日志可能包含其他应用
 
 「软件更新」默认自动下载并切换通过签名和兼容性检查的 Clash Monitor 正式版。关闭兼容升级开关可以仅检查版本。运行中的常驻保护不会被替换，有不兼容的变化时请择时手动升级。切换期间原有保护持续生效，确认不安全时仍会断网。Claude Desktop 和 Santa 需要单独确认升级。
 
-自动更新使用已安装版本内置的发布公钥。手动核验时可将 `SHA256SUMS.txt.sig` 与清单放在一起，使用此前已信任的 `release_signers` 执行下列命令，随后核对 ZIP 的 SHA-256。首次安装仍需独立确认公钥来源。项目签名与 Apple 签名和公证分别核验。
+自动更新使用已安装版本内置的发布公钥。手动核验时使用此前已信任的 `release_signers`。以下命令适用于完整版，轻量版请把两行中的 `SHA256SUMS-Full` 全部改为 `SHA256SUMS`。确认签名通过且 ZIP 显示 OK。首次安装仍需独立确认公钥来源。项目签名与 Apple 签名和公证分别核验。
 
 ```sh
-ssh-keygen -Y verify -f release_signers -I clash-monitor -n clash-monitor-release -s SHA256SUMS.txt.sig < SHA256SUMS.txt
-shasum -a 256 -c SHA256SUMS.txt
+ssh-keygen -Y verify -f release_signers -I clash-monitor -n clash-monitor-release -s SHA256SUMS-Full.txt.sig < SHA256SUMS-Full.txt
+shasum -a 256 -c SHA256SUMS-Full.txt
 ```
 
 已启用 Santa 时，单独删除 Clash Monitor 不会移除规则或恢复已接入的 CLI 缓存。卸载前先查阅 [仓库 README](https://github.com/Ray-hola/clash-monitor#readme) 的卸载说明，并保留对应版本源代码和恢复材料。不要清空 Santa 规则或整个系统防火墙。

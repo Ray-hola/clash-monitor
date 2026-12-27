@@ -291,6 +291,7 @@ struct TrafficWindow {
                 if !self.fatal { self.reason = "控制通道已断开，无法确认保护状态。请重新打开控制台。" }
                 self.fatal = true
                 self.setup.checking = false
+                self.setup.santaRequestUntil = nil
                 self.authorizing = false
                 self.monitoring = MonitoringState()
                 self.desktopUpdate = DesktopUpdateState()
@@ -410,9 +411,10 @@ struct TrafficWindow {
                 if d["authorized"] as? Bool == true {
                     authorizing = false
                     setup.activeEnrollment = false
-                    if selectedPage == .setup { refreshSetup() }
+                    if selectedPage == .setup || setup.santaRequestUntil != nil { refreshSetup() }
                 }
                 if d["event"] as? String == "error" {
+                    setup.santaRequestUntil = nil
                     if authorizing { setup.authorizationError = message }
                     setup.activeEnrollment = false
                     authorizing = false
@@ -423,6 +425,7 @@ struct TrafficWindow {
                 fatal = true; ready = false; authorizing = false
             default: break
             }
+            continueSantaInstall()
             if !setup.deferred && setupComplete { rememberSetup() }
         }
     }
@@ -515,6 +518,7 @@ struct TrafficWindow {
     }
 
     func send(_ action: String, target: String? = nil) {
+        if action == "block" || action == "santa" { setup.santaRequestUntil = nil }
         guard process?.isRunning == true else { return }
         if action == "authorize" || action == "santa" || action == "auto-authorize" {
             guard !authorizing else { return }
@@ -531,6 +535,7 @@ struct TrafficWindow {
             ready = false; authorizing = false
             setup.activeEnrollment = false
             setup.checking = false
+            setup.santaRequestUntil = nil
             message = "无法连接网关，受保护应用保持断网"
         }
     }

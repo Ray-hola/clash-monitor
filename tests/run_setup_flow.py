@@ -1,5 +1,8 @@
 """Run the native console against a temporary fake gateway, without any elevated actions."""
+import argparse
 import os
+import plistlib
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -38,6 +41,9 @@ for line in sys.stdin:
 """
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--santa-pkg', type=Path, help='Test a private copy of the official installer without opening it')
+    args = parser.parse_args()
     # The macOS Python launcher can inject the newest SDK even when Swift is older.
     env = os.environ.copy()
     env.pop('SDKROOT', None)
@@ -53,3 +59,23 @@ if __name__ == '__main__':
                         '-o', dest / 'flow', '-framework', 'SwiftUI', '-framework', 'AppKit', '-framework', 'WebKit'],
                        cwd=ROOT, env=dict(os.environ, SDKROOT=sdk), check=True)
         subprocess.run([dest / 'flow', dest / 'actions'], cwd=dest, check=True, timeout=35)
+        if args.santa_pkg:
+            contents = dest.resolve() / 'Test Full.app/Contents'
+            resources = contents / 'Resources'
+            binary = contents / 'MacOS/TestFlow'
+            binary.parent.mkdir(parents=True)
+            shutil.copy2(dest / 'flow', binary)
+            (contents / 'Info.plist').write_bytes(plistlib.dumps(dict(
+                CFBundleIdentifier='local.setup.tests.full', CFBundlePackageType='APPL', CFBundleExecutable=binary.name)))
+            installer = resources / 'Installers' / args.santa_pkg.name
+            installer.parent.mkdir(parents=True)
+            for source in [*ROOT.glob('Sources/*.py'), ROOT / 'Sources/release_signers']:
+                shutil.copyfile(source, resources / source.name)
+            shutil.copyfile(args.santa_pkg, installer)
+            subprocess.run([binary, '--test-full'], cwd=dest, check=True, timeout=120)
+            with installer.open('r+b') as stream:
+                stream.seek(1024)
+                changed = stream.read(1)[0] ^ 1
+                stream.seek(1024)
+                stream.write(bytes([changed]))
+            subprocess.run([binary, '--test-damaged'], cwd=dest, check=True, timeout=30)

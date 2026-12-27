@@ -15,6 +15,54 @@ import AppKit
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
         prefs.set(false, forKey: "SetupAcknowledged")
+        let fresh = GuardModel(preferences: prefs)
+        fresh.setup.runtime = true
+        func report(_ santa: String, enrolled: Bool = false) -> SetupReport {
+            SetupReport(proxy: "controller", managed: false, cli: "ok", santa: santa,
+                        enrolled: enrolled, desktopManaged: false, checks: true)
+        }
+        for state in ["ready", "service", "extension", "conflict", "untrusted", "unknown"] {
+            fresh.setup.report = report(state)
+            precondition(!fresh.santaMissing && !fresh.canStartSantaInstall)
+        }
+        fresh.setup.report = report("missing", enrolled: true)
+        precondition(!fresh.canStartSantaInstall && fresh.requiresSanta)
+        fresh.setup.report = report("missing")
+        precondition(!fresh.firewall && !fresh.ready && fresh.santaMissing && fresh.canStartSantaInstall)
+        precondition(fresh.setupItems.pending.contains { $0.id == "santa" && $0.action == .download })
+        fresh.setup.failed = true
+        precondition(!fresh.canStartSantaInstall)
+        fresh.setup.failed = false
+        fresh.manual = true
+        if CommandLine.arguments[1] == "--test-full" {
+            let file = SetupState.bundledSanta!
+            precondition(fresh.canStartSantaInstall && fresh.santaStatus.contains("无需下载"))
+            precondition(SetupState.verifyInstaller(file))
+            precondition(!SetupState.verifyInstaller(file.deletingLastPathComponent().appendingPathComponent("other.pkg")))
+            print("PASS Full bundle on first launch without proxy or firewall, verified official installer")
+            return
+        }
+        if CommandLine.arguments[1] == "--test-damaged" {
+            precondition(SetupState.bundledSanta != nil)
+            fresh.requestSantaInstall()
+            try await wait { !fresh.setup.checkingInstaller }
+            precondition(fresh.setup.installerNote.contains("未通过验证") && fresh.manual)
+            print("PASS modified installer rejected and manual block preserved")
+            return
+        }
+        precondition(SetupState.bundledSanta == nil && !fresh.canStartSantaInstall)
+        fresh.manual = false
+        fresh.setup.santaRequestUntil = ProcessInfo.processInfo.systemUptime + 60
+        fresh.continueSantaInstall()
+        precondition(fresh.setup.santaRequestUntil != nil)
+        fresh.manual = true
+        fresh.continueSantaInstall()
+        precondition(fresh.setup.santaRequestUntil == nil)
+        fresh.manual = false
+        fresh.setup.santaRequestUntil = ProcessInfo.processInfo.systemUptime - 1
+        fresh.continueSantaInstall()
+        precondition(fresh.setup.santaRequestUntil == nil)
+
         let log = URL(fileURLWithPath: CommandLine.arguments[1])
         func actions() throws -> [String] {
             try String(contentsOf: log, encoding: .utf8).components(separatedBy: .newlines)

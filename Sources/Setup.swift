@@ -37,6 +37,38 @@ struct SetupState {
     var lastChecked: Date?
     var authorizationError = ""
     var activeEnrollment = false
+    var santaRequestUntil: TimeInterval?
+    var checkingInstaller = false
+    var installerNote = ""
+
+    static let bundledSanta = Bundle.main.url(forResource: "santa-2026.11", withExtension: "pkg", subdirectory: "Installers")
+
+    // Same pinned size, digest, signer and macOS security assessment as the
+    // protected downloader. A local package never turns on network access.
+    static func verifyInstaller(_ file: URL) -> Bool {
+        guard let resources = Bundle.main.resourceURL, file == bundledSanta else { return false }
+        let script = """
+        import sys
+        from pathlib import Path
+        root = Path(sys.argv[1])
+        if root.resolve(strict=True) != root:
+            raise SystemExit(1)
+        sys.path.insert(0, str(root))
+        import delivery
+        package = root / 'Installers' / delivery.SANTA_FILE
+        if package != Path(sys.argv[2]) or package.resolve(strict=True) != package:
+            raise SystemExit(1)
+        delivery.verify_santa(package)
+        """
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        task.arguments = ["-IB", "-c", script, resources.path, file.path]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return false }
+        task.waitUntilExit()
+        return task.terminationStatus == 0
+    }
 
     // Don't launch the system Python stub before checking for Command Line Tools.
     static func runtimeAvailable() -> Bool {
@@ -65,6 +97,82 @@ extension GuardModel {
 
     var needsSantaSetup: Bool {
         (!santaOK || setup.report?.santa != "ready") && (!setup.basic || requiresSanta)
+    }
+
+    // Use the same verified setup report on all three pages. A missing or stale
+    // observation cannot authorize a reinstall or substitute for the live audit.
+    var santaMissing: Bool {
+        setup.report?.santa == "missing" && !requiresSanta && !santaOK && santaUpdate.original.isEmpty
+    }
+
+    var santaStatus: String {
+        switch setup.report?.santa {
+        case "ready":
+            if santaEnabled || santaOK { return santaDetail }
+            return "Santa 已安装，等待接入启动保护"
+        case "missing":
+            guard santaMissing else { return "已有保护记录，未找到 Santa 组件，请复查" }
+            if setup.checkingInstaller { return "正在核验随附的 Santa 官方安装包…" }
+            if !setup.installerNote.isEmpty { return setup.installerNote }
+            if SetupState.bundledSanta != nil { return "已随附官方安装包，无需下载。Santa 可观察全机程序启动，请在 macOS 安装器中确认。" }
+            if setup.santaRequestUntil != nil { return "等待系统保护和代理检查通过，随后自动下载" }
+            if ["downloading", "prepared", "failed"].contains(santaUpdate.phase) { return santaUpdate.detail }
+            return manual ? "手动断网中，恢复后可在这里安装" : "可在此下载并验证官方安装包。Santa 可观察全机程序启动，安装时由 macOS 请求确认。"
+        case "extension": return "Santa 已安装，等待启用端点安全扩展"
+        case "service", "unknown": return "Santa 已安装，请复查服务与系统权限"
+        case "conflict": return "Santa 已安装，已有其他策略"
+        case "untrusted": return "Santa 组件未通过验证，请核对来源"
+        default: return setup.failed ? "暂时无法确认 Santa 状态，请重新检测" : "正在检查 Santa…"
+        }
+    }
+
+    var canStartSantaInstall: Bool {
+        santaMissing && setup.runtime == true && !setup.failed && (!manual || SetupState.bundledSanta != nil) && !fatal && !authorizing &&
+        !switching && !setup.checking && !setup.checkingInstaller && setup.santaRequestUntil == nil && !santaUpdate.busy
+    }
+
+    func requestSantaInstall() {
+        guard canStartSantaInstall else { return }
+        if let file = SetupState.bundledSanta {
+            setup.checkingInstaller = true
+            setup.installerNote = ""
+            Task {
+                let valid = await Task.detached(priority: .userInitiated) { SetupState.verifyInstaller(file) }.value
+                defer { setup.checkingInstaller = false }
+                guard valid else {
+                    setup.installerNote = "随附安装包未通过验证，已停止。请核对完整版的签名和校验值。"
+                    return
+                }
+                guard santaMissing, !fatal, !switching, !authorizing,
+                      !FileManager.default.fileExists(atPath: "/Applications/Santa.app") else {
+                    setup.installerNote = "本机状态已变化，已取消安装。请重新检测。"
+                    refreshSetup()
+                    return
+                }
+                do {
+                    let installer = URL(fileURLWithPath: "/System/Library/CoreServices/Installer.app")
+                    _ = try await NSWorkspace.shared.open([file], withApplicationAt: installer, configuration: .init())
+                    setup.installerNote = "安装包已通过验证。请在系统窗口完成安装，返回后自动复查。"
+                } catch {
+                    setup.installerNote = "未能打开 macOS 安装器，请重试。"
+                }
+            }
+            return
+        }
+        setup.santaRequestUntil = ProcessInfo.processInfo.systemUptime + 90
+        if !firewall { send("authorize") }
+        else { refreshSetup() }
+    }
+
+    func continueSantaInstall() {
+        guard let until = setup.santaRequestUntil else { return }
+        guard santaMissing, !setup.failed, !manual, !fatal, ProcessInfo.processInfo.systemUptime < until else {
+            setup.santaRequestUntil = nil
+            return
+        }
+        guard ready && firewall && vpnReady && tun && !authorizing && !updateBusy && !setup.checking else { return }
+        setup.santaRequestUntil = nil
+        send("santa-install")
     }
 
     var setupComplete: Bool {
@@ -132,9 +240,7 @@ extension GuardModel {
         if needsSantaSetup {
             switch report.santa {
             case "missing":
-                let note = ["downloading", "prepared", "failed"].contains(santaUpdate.phase) ? santaUpdate.detail :
-                    "启用系统保护后可验证并打开官方安装包。Santa 可观察全机程序启动，需你在系统窗口确认安装。"
-                todo.append(SetupItem("santa", "安装 Santa", note, .download))
+                todo.append(SetupItem("santa", santaMissing ? "安装 Santa" : "复查 Santa", santaStatus, .download))
             case "untrusted":
                 todo.append(SetupItem("signature", "未能验证 Santa", "安装路径、所有者或官方签名异常。请核对官方安装包。", .download))
             case "extension":

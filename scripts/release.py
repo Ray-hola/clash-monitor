@@ -50,7 +50,28 @@ def notices(source, folder):
     shutil.copyfile(sysroot / 'share/doc/rust/COPYRIGHT-library.html', folder / 'Rust-Notices.html')
 
 
-def verify(folder, version):
+SANTA_NOTICES = {
+    'SantaLicense.txt': '8c6db340475136df3c1201d458fa5755698eace76e510471ecc9d857d6083dac',
+    'ThirdPartyLicenses.txt': '2c15cad129a96ac6aa400cbc4a542c99f045ee07f9ff22d29ebc89d4e3fbc572',
+}
+
+
+def bundle_santa(folder, assets):
+    import delivery
+    app = folder / 'Clash Monitor.app'
+    installers = app / 'Contents/Resources/Installers'
+    installers.mkdir()
+    for name, digest in {**SANTA_NOTICES, delivery.SANTA_FILE: delivery.SANTA_HASH}.items():
+        src = assets / name
+        if src.is_symlink() or not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != digest:
+            raise ValueError('Unexpected or missing Santa resource: ' + name)
+        shutil.copyfile(src, installers / name)
+        (installers / name).chmod(0o644)
+    delivery.verify_santa(installers / delivery.SANTA_FILE)
+    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', app], check=True)
+
+
+def verify(folder, version, full=False):
     if signed_version(folder) != version:
         raise ValueError('Version mismatch')
     icon = (folder / 'Clash Monitor.app/Contents/Resources/AppIcon.icns').read_bytes()
@@ -73,8 +94,18 @@ def verify(folder, version):
                 raise ValueError('Missing executable mode for ' + path.name)
         if any((folder / app).rglob('*.app')):
             raise ValueError('Unexpected nested app')
+    allowed_pkg = None
+    if full:
+        import delivery
+        allowed_pkg = folder / 'Clash Monitor.app/Contents/Resources/Installers' / delivery.SANTA_FILE
+        delivery.verify_santa(allowed_pkg)
+        for name, digest in SANTA_NOTICES.items():
+            if hashlib.sha256((allowed_pkg.parent / name).read_bytes()).hexdigest() != digest:
+                raise ValueError('Unexpected Santa notice')
     forbidden = [os.fsencode(Path.home()) + b'/', b'/private/var/folders/']
     for path in folder.rglob('*'):
+        if path == allowed_pkg and path.is_file() and not path.is_symlink():
+            continue
         if path.is_symlink() or path.name.startswith('.') or path.suffix in {
                 '.log', '.pyc', '.pkg', '.mobileconfig', '.systemextension', '.yaml', '.yml'}:
             raise ValueError('Unexpected release content: ' + path.name)
@@ -87,6 +118,8 @@ def verify(folder, version):
 def main():
     args = argparse.ArgumentParser()
     args.add_argument('--sign', action='store_true', help='Sign the checksum with the private release key')
+    args.add_argument('--with-santa', type=Path, metavar='DIRECTORY',
+                      help='Also create the Full ZIP from a pinned official package and license files')
     options = args.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise ValueError('Build on an Apple Silicon Mac')
@@ -114,35 +147,45 @@ def main():
         shutil.copyfile(source / 'docs/INSTALL.md', folder / 'INSTALL.md')
         (folder / 'SOURCE.txt').write_text(f'https://github.com/Ray-hola/clash-monitor/commit/{commit}\n')
         notices(source, folder)
-        verify(folder, version)
-        archive = temp / (title + '.zip')
-        with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as z:
-            for path in sorted(folder.rglob('*')):
-                z.write(path, path.relative_to(temp))
-        extracted = temp / 'check'
-        subprocess.run(['/usr/bin/ditto', '-x', '-k', archive, extracted], check=True)
-        verify(extracted / title, version)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        out = destination / commit
-        out.mkdir(exist_ok=True)
-        manifest = temp / 'SHA256SUMS.txt'
-        manifest.write_text(f'{digest}  {archive.name}\n')
-        signature = temp / 'SHA256SUMS.txt.sig'
-        if options.sign:
-            key = Path.home() / '.config/clash-monitor-signing/releases'
-            if key.is_symlink() or not key.is_file() or key.stat().st_mode & 0o077 or key.stat().st_uid != os.getuid():
-                raise ValueError('Release signing key not protected')
-            subprocess.run(['/usr/bin/ssh-keygen', '-Y', 'sign', '-f', key, '-n', 'clash-monitor-release',
-                            manifest], check=True)
-            sys.path.insert(0, str(source / 'Sources'))
-            from delivery import verify_manifest
-            if verify_manifest(manifest.read_bytes(), signature.read_bytes(), archive.name) != digest:
-                raise ValueError('Release signature verification failed')
-        elif (out / signature.name).exists():
-            raise ValueError('Refusing to replace an existing signed release with an unsigned build')
-        for item in [archive, manifest] + ([signature] if options.sign else []):
-            item.replace(out / item.name)
-        print(f'{commit}\n{out / archive.name}\n{digest}')
+        sys.path.insert(0, str(source / 'Sources'))
+        package(folder, version, destination, commit, options)
+        if options.with_santa:
+            full = temp / (title + '-Full')
+            folder.rename(full)
+            bundle_santa(full, options.with_santa)
+            package(full, version, destination, commit, options, full=True)
+
+
+def package(folder, version, destination, commit, options, full=False):
+    temp, title = folder.parent, folder.name
+    verify(folder, version, full)
+    archive = temp / (title + '.zip')
+    with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as z:
+        for path in sorted(folder.rglob('*')):
+            z.write(path, path.relative_to(temp))
+    extracted = temp / ('check-' + title)
+    subprocess.run(['/usr/bin/ditto', '-x', '-k', archive, extracted], check=True)
+    verify(extracted / title, version, full)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    out = destination / commit
+    out.mkdir(exist_ok=True)
+    manifest = temp / ('SHA256SUMS-Full.txt' if full else 'SHA256SUMS.txt')
+    manifest.write_text(f'{digest}  {archive.name}\n')
+    signature = temp / (manifest.name + '.sig')
+    if options.sign:
+        key = Path.home() / '.config/clash-monitor-signing/releases'
+        if key.is_symlink() or not key.is_file() or key.stat().st_mode & 0o077 or key.stat().st_uid != os.getuid():
+            raise ValueError('Release signing key not protected')
+        subprocess.run(['/usr/bin/ssh-keygen', '-Y', 'sign', '-f', key, '-n', 'clash-monitor-release',
+                        manifest], check=True)
+        from delivery import verify_manifest
+        if verify_manifest(manifest.read_bytes(), signature.read_bytes(), archive.name) != digest:
+            raise ValueError('Release signature verification failed')
+    elif (out / signature.name).exists():
+        raise ValueError('Refusing to replace an existing signed release with an unsigned build')
+    for item in [archive, manifest] + ([signature] if options.sign else []):
+        item.replace(out / item.name)
+    print(f'{commit}\n{out / archive.name}\n{digest}')
 
 
 if __name__ == '__main__':

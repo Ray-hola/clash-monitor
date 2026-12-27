@@ -580,9 +580,11 @@ private struct UpdatesPane: View {
                     HStack {
                         SectionTitle("Santa 启动保护")
                         Spacer()
-                        if model.santaUpdate.phase == "available" || model.setup.report?.santa == "missing" {
-                            Button("验证并打开安装包") { model.send("santa-install") }
-                                .disabled(!model.ready || !model.firewall || model.updateBusy)
+                        if model.santaMissing {
+                            SantaInstallButton(model: model)
+                        } else if model.setup.report?.santa == "ready" && model.santaUpdate.phase == "available" && !model.santaUpdate.original.isEmpty {
+                            Button("升级 Santa…") { model.send("santa-install") }
+                                .disabled(!model.ready || !model.firewall || model.updateBusy || model.authorizing)
                         }
                         Link("官方版本 ↗", destination: URL(string: "https://github.com/northpolesec/santa/releases/latest")!)
                     }
@@ -591,8 +593,12 @@ private struct UpdatesPane: View {
                             (model.santaUpdate.latest.isEmpty ? "" : "    ·    官方版本 " + model.santaUpdate.latest))
                             .monospacedDigit().font(.callout)
                     }
-                    Text(model.santaUpdate.detail.isEmpty ? "有受保护会话时暂缓升级。" : model.santaUpdate.detail)
+                    Text(model.santaMissing || model.santaUpdate.detail.isEmpty ? model.santaStatus : model.santaUpdate.detail)
                         .font(.callout).foregroundStyle(.secondary)
+                }
+                .onAppear { model.refreshSetup() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    model.refreshSetup()
                 }
                 Label("检查失败不会切换代理或关闭应用。桌面版成功启动并通过复核后，保留当前版和一份回滚备份。",
                       systemImage: "lock.shield").font(.callout).foregroundStyle(.secondary)
@@ -695,17 +701,25 @@ private struct UpdatesPane: View {
     }
 }
 
+private struct SantaInstallButton: View {
+    @ObservedObject var model: GuardModel
+    var body: some View {
+        if model.setup.santaRequestUntil != nil {
+            Button("取消等待") { model.setup.santaRequestUntil = nil }
+        } else if model.santaUpdate.busy || model.switching || model.setup.checkingInstaller {
+            ProgressView().controlSize(.small)
+        } else {
+            Button(SetupState.bundledSanta != nil ? "安装随附的 Santa" : model.firewall ? "下载安装 Santa" : "启用保护并下载安装") {
+                model.requestSantaInstall()
+            }.buttonStyle(.borderedProminent).disabled(!model.canStartSantaInstall)
+        }
+    }
+}
+
 private struct Enforcement: View {
     @ObservedObject var model: GuardModel
     @AppStorage("AutoProtectOnLaunch") private var autoProtect = true
-    @State private var santaInstalled = false
-    private let santaURL = URL(string: "https://github.com/northpolesec/santa/releases/latest")!
-
-    // This is only an installation hint. The privileged helper verifies ownership,
-    // the tool's code signature, Monitor mode and the actual rules before enrollment.
-    private func refreshSanta() {
-        santaInstalled = FileManager.default.isExecutableFile(atPath: "/Applications/Santa.app/Contents/MacOS/santactl")
-    }
+    private var serviceReady: Bool { model.setup.report?.santa == "ready" }
 
     var body: some View {
         ScrollView {
@@ -723,24 +737,31 @@ private struct Enforcement: View {
                     Image(systemName: "lock.shield.fill").font(.system(size: 40)).foregroundStyle(Ink.teal.gradient)
                     VStack(alignment: .leading, spacing: 5) {
                         SectionTitle("Santa")
-                        Indicator(label: santaInstalled ? model.santaDetail : "未找到 Santa，请先单独安装",
-                                  ok: santaInstalled && model.santaOK)
+                        Indicator(label: model.santaStatus, ok: serviceReady && model.santaOK)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
-                    if santaInstalled {
+                    if model.santaMissing {
+                        SantaInstallButton(model: model)
+                    } else if serviceReady {
                         Button(model.authorizing ? "等待授权…" : (model.santaEnabled ? "复核并修复" : "接入 Santa")) { model.send("santa") }
                             .buttonStyle(.borderedProminent).disabled(model.authorizing || model.fatal)
                     } else {
-                        Button("设置 Santa") { model.selectedPage = .setup }
+                        Button("查看设置向导") {
+                            model.selectBasic(false)
+                            model.selectedPage = .setup
+                        }
                     }
                 }
-                .onAppear(perform: refreshSanta)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshSanta() }
-                if !santaInstalled || !model.santaEnabled {
+                .onAppear { model.refreshSetup() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refreshSetup() }
+                if !serviceReady || !model.santaEnabled {
                     VStack(alignment: .leading, spacing: 9) {
                         SectionTitle("启用 Claude 启动保护")
                         Text("基础网关仅保护从专用入口启动的应用。拦截匹配签名的其他副本、受管桌面版和内置更新检查还需要 Santa。")
-                        Text("安装官方 Santa 后，在系统设置里启用端点安全扩展，并给 Santa Endpoint Security Extension 完全磁盘访问权限。保持 Monitor 模式，再回到这里接入。")
+                        if !serviceReady {
+                            Text("首次接入需要在系统设置中启用端点安全扩展，并允许 Santa Endpoint Security Extension 完全磁盘访问。返回此窗口会自动复查。")
+                        }
                         Text("接入后，匹配的 Claude 启动规则对这台 Mac 的所有用户生效。请先确认其他账户不需要直接打开 Claude。")
                         HStack {
                             settings("端点安全扩展", "com.apple.LoginItems-Settings.extension?ExtensionPointIdentifier=com.apple.system_extension.endpoint_security")
@@ -768,11 +789,10 @@ private struct Enforcement: View {
                     SectionTitle("系统权限与范围").foregroundStyle(.primary)
                     Text("Santa 需要端点安全扩展与完全磁盘访问权限。监控模式会观察全机程序启动，Clash Monitor 只添加 Claude 规则，不配置云同步。")
                     Text("未签名、改签名、解释器脚本、系统代发和非 TCP / UDP 流量没有完整覆盖。扩展停用时，外部启动可能绕过网关。")
-                    if santaInstalled && model.santaEnabled {
+                    if serviceReady && model.santaEnabled {
                         HStack {
                             settings("端点安全扩展", "com.apple.LoginItems-Settings.extension?ExtensionPointIdentifier=com.apple.system_extension.endpoint_security")
                             settings("完全磁盘访问权限", "com.apple.preference.security?Privacy_AllFiles")
-                            Link("获取 Santa", destination: santaURL)
                         }
                     }
                 }.font(.callout).foregroundStyle(.secondary).lineSpacing(3)
@@ -912,11 +932,12 @@ private struct SetupPage: View {
             }
         case .download:
             VStack(alignment: .trailing, spacing: 6) {
-                if model.setup.report?.santa == "missing" {
-                    Button("下载安装 Santa") { model.send("santa-install") }
-                        .disabled(!model.ready || !model.firewall || model.switching)
+                if model.santaMissing {
+                    SantaInstallButton(model: model)
                 }
-                Link("官方安装包 ↗", destination: URL(string: "https://github.com/northpolesec/santa/releases/latest")!)
+                if !model.santaMissing || (SetupState.bundledSanta == nil && model.santaUpdate.phase == "failed") {
+                    Link("官方安装包 ↗", destination: URL(string: "https://github.com/northpolesec/santa/releases/latest")!)
+                }
             }
         case .openVerge:
             if let url = verge {

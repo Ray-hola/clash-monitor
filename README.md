@@ -4,9 +4,11 @@
 
 macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Claude Code CLI 与 Clash Chrome。
 
-[下载 Apple Silicon 版本](https://github.com/Ray-hola/clash-monitor/releases/latest) · [安装、权限和依赖说明](docs/INSTALL.md)
+[新 Mac 下载完整版（Apple Silicon）](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.1/Clash-Monitor-0.6.1-macOS-arm64-Full.zip) · [所有版本和签名](https://github.com/Ray-hola/clash-monitor/releases/latest) · [安装、权限和依赖说明](docs/INSTALL.md)
 
-预构建包使用本地临时签名，未通过 Apple 公证。需要现有 Clash Verge Rev、TUN、专用代理入口和系统 Python 3。向导可下载和验证 Santa 官方安装包，安装与扩展授权由用户在系统窗口确认。基础网关可单独运行，拦截签名匹配的外部启动、受管桌面版及内置更新检查依赖 Santa。
+完整版随附 [Santa 2026.11 官方安装包](https://github.com/northpolesec/santa/releases/tag/2026.11)。打开「设置向导」点「安装随附的 Santa」，无需再下载，安装与扩展授权由你在系统窗口确认。已装 Santa 的 Mac 和自动更新可用轻量版。
+
+Clash Monitor 使用本地临时签名，未通过 Apple 公证。联网保护需要现有 Clash Verge Rev、TUN、专用代理入口和系统 Python 3。基础网关可单独运行，拦截签名匹配的外部启动、受管桌面版及内置更新检查依赖 Santa。
 
 ```
 受保护应用（专用进程身份）→ 本地网关 → 现有 Clash 127.0.0.1:7893 → 代理节点
@@ -79,7 +81,7 @@ macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Cl
 
 「概览」显示网关、受保护应用和检查结果。工具栏「代理」可查看端口、接口、进程数及断网状态。关掉最后一个 Claude 窗口后，再点「切换到应用」或打开 Claude Gateway，会向受保护的原进程发送 macOS 重新打开窗口事件。手动断网状态保持不变。
 
-1. 需要系统级启动限制时，另行安装 [Santa](https://github.com/northpolesec/santa/releases/tag/2026.10)。在系统设置的「通用 → 登录项与扩展」按类别找到「端点安全扩展」，点详情，开启 Santa，点完成。在「隐私与安全性 → 完全磁盘访问权限」允许 **Santa Endpoint Security Extension**。
+1. 新电脑建议下载文件名含 `Full` 的完整版。在「设置向导」或「启动保护」点「安装随附的 Santa」，在系统安装器确认。轻量版可通过受保护网关下载。检测到已有安装时直接检查服务和权限。首次接入时，在系统设置的「通用 → 登录项与扩展」中启用 Santa 端点安全扩展，在「隐私与安全性 → 完全磁盘访问权限」允许 **Santa Endpoint Security Extension**。
 2. 在控制台「启动保护」点「接入 Santa」。已有受管理的 Santa 或冲突规则时，本工具会停止接入。仅支持本机 Monitor 模式，不配置云同步。Santa 会在全机观察程序启动，本地日志可能含其他程序的路径和参数。规则为系统范围，其他用户直接运行同一 Claude 签名也会被拒绝。
 3. 等到签名规则、防火墙、TUN 和 VPN 均通过。从「概览」、Claude Gateway 或下方的受保护命令启动。外部副本不会自动转到网关，匹配的直启会被拒绝。重新命名、拷贝、原子替换不会改变原有签名身份。
 4. 如需访问桌面项目，在「隐私与安全性 → 文件与文件夹」检查小写 **claude** 下的「桌面文件夹」。这个授权独立于 Santa。无须给 Claude 完全磁盘访问权限。[Apple 文件夹权限说明](https://support.apple.com/zh-cn/guide/mac-help/mchld5a35146/mac)
@@ -312,7 +314,9 @@ node tests/test_checks_frontend.cjs
 
 需要更新本机应用时，执行 `bash install.sh`。上面的构建与回归命令不会替换正在运行的应用。
 
-发布维护者可以在依赖缓存和 Rust 标准库版权文档就绪后，在干净的 Git 工作区运行 `/usr/bin/python3 -IB scripts/release.py`。脚本从当前提交重新构建，仅打包三个应用、安装说明、源码标识和依赖声明。它跳过本机 Claude 图标，排除可选的 Chromium 与 Mihomo，解压验证签名、版本和架构后，在 `build/releases/<提交号>/` 输出 ZIP 和 SHA-256 清单。脚本不会安装或上传。需要供自动更新使用时运行 `/usr/bin/python3 -IB scripts/release.py --sign`，使用仓库外的专用发布私钥签署清单并自动核验。发布 ZIP、`SHA256SUMS.txt` 和 `SHA256SUMS.txt.sig`。未签名的版本不能自动安装。不要上传签名私钥。
+发布维护者可以在依赖缓存和 Rust 标准库版权文档就绪后，在干净的 Git 工作区运行 `/usr/bin/python3 -IB scripts/release.py`。脚本从当前提交重新构建，默认打包三个应用、安装说明、源码标识和依赖声明。它跳过本机 Claude 图标，排除可选的 Chromium 与 Mihomo，解压验证签名、版本和架构后，在 `build/releases/<提交号>/` 输出 ZIP 和 SHA-256 清单。脚本不会安装或上传。需要供自动更新使用时运行 `/usr/bin/python3 -IB scripts/release.py --sign`，使用仓库外的专用发布私钥签署清单并自动核验。发布 ZIP、`SHA256SUMS.txt` 和 `SHA256SUMS.txt.sig`。未签名的版本不能自动安装。不要上传签名私钥。
+
+如需同时构建完整版，将 [santa-2026.11.pkg](https://github.com/northpolesec/santa/releases/tag/2026.11) 和同一标签下 [Source/gui/Resources](https://github.com/northpolesec/santa/tree/2026.11/Source/gui/Resources) 中的 `SantaLicense.txt`、`ThirdPartyLicenses.txt` 放在同一目录。运行 `/usr/bin/python3 -IB scripts/release.py --sign --with-santa 目录路径`。脚本核对三份文件的摘要、官方安装包的签名和 macOS 安全评估，保留原始安装包。额外发布 `-Full.zip`、`SHA256SUMS-Full.txt` 和 `SHA256SUMS-Full.txt.sig`。可用 `/usr/bin/python3 -IB tests/run_setup_flow.py --santa-pkg 安装包路径` 测试首次启动和损坏拦截。
 
 检测后端使用 Rust，原生界面使用 SwiftUI / WebKit，网关与 PF 启动器保留 Python 3 / Ruby YAML 实现；当前构建目标为 Apple Silicon，SDK 默认优先使用已验证的 macOS 26.5，未安装时从 Xcode Command Line Tools 自动选择，也可通过 SDKROOT 指定与本机编译器匹配的版本。首次构建需要 Rust / Cargo、Xcode Command Line Tools、Python 3 与 Ruby，并需先运行 cargo fetch 下载依赖；build.sh 使用本地依赖缓存离线构建。安装前备份旧 App，不自动关闭用户应用或更换浏览器入口。
 
