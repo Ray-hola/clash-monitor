@@ -72,7 +72,7 @@ def publish(data):
 
 class Server:
     def __init__(self, support):
-        self.commands = asyncio.Queue(64)
+        self.commands = None
         self.path = support / SOCKET
         self.server = None
         self.connected = False
@@ -104,6 +104,8 @@ class Server:
             writer.close()
 
     async def start(self):
+        # Python 3.9 binds queues to the loop active at construction.
+        self.commands = asyncio.Queue(64)
         # Called only after acquiring guard.lock. Never unlink a foreign entry.
         if os.path.lexists(self.path):
             mark = self.path.lstat()

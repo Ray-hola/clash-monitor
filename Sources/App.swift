@@ -166,6 +166,8 @@ struct TrafficWindow {
     @Published var chromium = false
     @Published var managed = false
     @Published var upstream = 7893
+    @Published var routeInfo = [String: String]()
+    @Published var routeNote = ""
     @Published var latency = 0
     @Published var connections = 0
     @Published var upload = 0
@@ -384,6 +386,8 @@ struct TrafficWindow {
                 chromePID = Int32(d["chrome_pid"] as? Int ?? 0)
                 chromiumPID = Int32(d["chromium_pid"] as? Int ?? 0)
                 update(\.upstream, d["upstream"] as? Int ?? 7893)
+                update(\.routeInfo, d["route"] as? [String: String] ?? [:])
+                update(\.routeNote, d["route_note"] as? String ?? "")
                 update(\.latency, d["latency"] as? Int ?? 0)
                 update(\.connections, d["connections"] as? Int ?? 0)
                 update(\.upload, d["upload"] as? Int ?? 0)

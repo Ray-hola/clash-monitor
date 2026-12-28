@@ -18,6 +18,16 @@
 - 先安装并配置 Clash Verge Rev。启用 TUN 和自动路由，准备唯一的本机 mixed 监听入口 `127.0.0.1:7893`，固定到已有的纯代理组。所有分支均须为代理路径，包含 DIRECT、GLOBAL、循环或未知路径会阻断。应用需要读取 Verge 的运行配置并访问本机 Verge 控制套接字。仅有同端口的普通 HTTP 代理无法通过检查。
 - 另行安装要保护的 Claude Desktop、Claude Code 原生程序或 Google Chrome。发布包不含这些应用、Mihomo、代理订阅或节点凭据。
 
+## 0.6.2 的专用入口自动切换（可选）
+
+请先按下节完成安装与首次启动。如果希望在故障时自动切换节点，请在 Clash Verge 为专用入口选好 fallback 组，逐个核对组内 2 至 8 个配置内节点及顺序。确认可信后，在本机执行下方命令。请勿使用其他设备的信任记录。
+
+```sh
+/usr/bin/python3 -IB "$HOME/Applications/Clash Monitor.app/Contents/Resources/failover.py" --trust-current-fallback
+```
+
+登记在下一次启动网关时生效。只重开控制台不会重载网关。如果节点或认证信息变更，请先核对来源，按 [0.6.2 配置说明](https://github.com/Ray-hola/clash-monitor/blob/v0.6.2/README.md#专用入口与自动切换062) 重新登记。
+
 ## 安装与启动
 
 1. 从 [GitHub Releases](https://github.com/Ray-hola/clash-monitor/releases) 下载同一版本的 ZIP、对应清单和签名，放在同一空目录中。按本文末尾的步骤核对签名和文件摘要。
@@ -54,6 +64,8 @@
 Santa 可观察整台 Mac 的进程启动，本地日志可能包含其他应用的路径和参数。匹配的启动规则对全机生效，其他账户直接打开同签名的 Claude 也可能被拒绝。仅在接受这个范围时接入。Clash Monitor 不配置云端同步。
 
 ## 升级和卸载
+
+**从 0.6.0 或 0.6.1 升级到 0.6.2 需要手动切换一次网关。** 本次修改了常驻网关，无法在旧进程内生效。请先下载并核验安装包，保存工作并备份旧版，再在可以短暂断开受保护连接时选择「停止网关并断网」，一起替换三个应用，重新打开 Clash Monitor 并确认保护已恢复。
 
 从 0.5.x 迁移到常驻版本需要一次网关切换。以后 ⌘Q 或退出控制台会保留后台网关和受保护会话。要停止服务，请在菜单栏选择「停止网关并断网」。手动更换整个程序或卸载前，请先保存工作并停止网关。
 

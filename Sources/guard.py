@@ -25,6 +25,7 @@ from typing import NamedTuple
 if __name__ == '__main__':
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import resident
+import failover
 import relay
 import handoff
 import vpn_check
@@ -323,8 +324,9 @@ def clash_proxies():
         connection.close()
 
 
-def live_route(listeners, port):
-    proxies = clash_proxies()
+def live_route(listeners, port, proxies=None):
+    if proxies is None:
+        proxies = clash_proxies()
     validate_entry(listeners, proxies, port)
     pending = [next(item['proxy'] for item in listeners if item.get('port') == port)]
     route = {}
@@ -352,11 +354,18 @@ def live_route(listeners, port):
     return route
 
 
-def inspect_entry():
+def inspect_entry(pin=None, *, enroll=False):
     managed = managed_mihomo.selected()
     port = managed_mihomo.PORT if managed else UPSTREAM_PORT
     path, stamp, digest, listeners = listener_snapshot(managed)
-    route = live_route(listeners, port)
+    observe = pin is not None or enroll
+    if observe and managed:
+        raise ValueError('内置代理不使用外部自动切换组')
+    proxies = clash_proxies() if observe else None
+    route = live_route(listeners, port, proxies) if observe else live_route(listeners, port)
+    if observe:
+        group = next(i['proxy'] for i in listeners if i.get('port') == port)
+        view = failover.describe(group, proxies, path, digest, pin)
     current = verify_snapshot(path, stamp, digest, managed)
     if current != stamp:
         # The first controller read may have preceded a reload. Revalidate once
@@ -366,12 +375,22 @@ def inspect_entry():
         if verify_snapshot(path, current, digest, managed) != current:
             raise ValueError('检测期间 Clash 专用入口配置持续重写，无法确认路径')
     identity = json.dumps((port, route), ensure_ascii=False, sort_keys=True).encode()
-    return hashlib.sha256(digest + identity).hexdigest()
+    key = hashlib.sha256(digest + identity).hexdigest()
+    return (key, view) if observe else key
 
 
-async def entry_probe():
+async def entry_probe(pin=None):
     try:
-        return await asyncio.wait_for(asyncio.to_thread(inspect_entry), ENTRY_PROBE_TIMEOUT)
+        async def read():
+            for attempt in range(2):
+                try:
+                    return await asyncio.to_thread(inspect_entry, pin) if pin else await asyncio.to_thread(inspect_entry)
+                except (TimeoutError, socket.timeout):
+                    # Only retry a controller read timeout within the original deadline.
+                    if attempt:
+                        raise
+                    logger.info('专用入口控制器读取超时 · 在原时限内复查一次')
+        return await asyncio.wait_for(read(), ENTRY_PROBE_TIMEOUT)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException,
             subprocess.TimeoutExpired, asyncio.TimeoutError) as e:
         detail = str(e) if isinstance(e, ValueError) else error_kind(e)
@@ -412,6 +431,7 @@ class Gate:
         self.vpn_checked = 0.0
         self.vpn_reason = '等待 VPN 必检'
         self.backend_current = None
+        self.before_connect = None
         self.audit_pause = None
 
     def tun_current(self):
@@ -545,6 +565,12 @@ class Gate:
                 return
             self.pending.add(writer)
             if not await self.wait_until_permitted(reader, writer):
+                return
+            # A fallback can change between periodic samples. Never open a new
+            # upstream for a route which has not passed its own admission checks.
+            if self.before_connect and not await self.before_connect():
+                return
+            if writer.is_closing() or reader.exception() is not None:
                 return
             self.pending.discard(writer)
             self.connections.add(writer)
@@ -786,6 +812,13 @@ class Application:
         self.manual_marker = None
         self.setup_job = None
         self.setup_configured = False
+        self.route_pin = None
+        self.route_view = None
+        self.route_note = ''
+        self.rechecking = False
+        self.next_recheck = 0.0
+        self.route_read_lock = None
+        self.admission_batch = None
 
     async def setup(self):
         SUPPORT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -812,6 +845,15 @@ class Application:
         upstream = managed_mihomo.PORT if self.managed_session else UPSTREAM_PORT
         self.gate = Gate(upstream, require_tun=True, require_vpn=True)
         self.gate.backend_current = self.backend_current
+        if upstream == UPSTREAM_PORT:
+            try:
+                self.route_pin = failover.read_pin(SUPPORT)
+            except (OSError, ValueError):
+                self.route_pin = 'invalid'
+                logger.warning('自动切换信任记录无法核验 · 保持阻断')
+            if self.route_pin:
+                self.route_read_lock = asyncio.Lock()
+                self.gate.before_connect = self.admit_route
         # The automatic startup check must never undo an explicit offline choice.
         self.manual_marker = SUPPORT / 'manual-block'
         try:
@@ -1023,6 +1065,8 @@ class Application:
                     monitoring=self.observations.snapshot(self.gate),
                     code_available=self.code_pid in self.code_launchers, code_sessions=self.code_sessions,
                     code_entry=self.local_code_entry(), santa=self.santa_state(),
+                    route=self.route_view.summary() if self.route_view else {},
+                    route_note=self.route_note,
                     claude_updates=self.claude_updates if self.audit_current() else None,
                     desktop_update=self.desktop_updater.state,
                     monitor_update=self.release_checks.monitor,
@@ -1222,15 +1266,96 @@ class Application:
                 and self.gate.vpn_current() and self.backend_available())
 
     def backend_available(self):
-        return self.gate.backend_current is None or self.gate.backend_current()
+        return not self.rechecking and (self.gate.backend_current is None or self.gate.backend_current())
 
     def backend_current(self):
-        return self.audit_current() and (not managed_mihomo.selected() or
+        return not self.rechecking and self.audit_current() and (not managed_mihomo.selected() or
                 (self.managed_epoch is not None and managed_mihomo.generation() == self.managed_epoch))
+
+    async def checked_entry(self):
+        if not self.route_pin or self.gate.upstream_port != UPSTREAM_PORT:
+            return await entry_probe()
+        async with self.route_read_lock:
+            result = await entry_probe(self.route_pin)
+            if isinstance(result, ProxyFailure):
+                self.route_view = None
+                self.route_note = failover.INVALID if result.detail == failover.INVALID else result.reason
+                return result
+            path, view = result
+            previous, self.route_view = self.route_view, view
+            if not previous or (previous.active, previous.selected) != (view.active, view.selected):
+                logger.info('专用代理路径 · %s · %s', view.summary()['mode'], view.label)
+            if not view.automatic:
+                return ProxyFailure('专用入口回到固定节点 · 等待复核自动组', view.label)
+            return path
+
+    async def admit_route(self):
+        generation = self.gate.generation
+        # Coalesce only callers already waiting before the read starts. There
+        # is no timed cache: a later socket cannot reuse an earlier verdict.
+        if self.admission_batch is None:
+            self.admission_batch = asyncio.create_task(self._admission_read())
+        batch = self.admission_batch
+        route = await asyncio.shield(batch)
+        if generation != self.gate.generation or not self.gate.permitted():
+            return False
+        if isinstance(route, ProxyFailure):
+            self.invalidate_path(route.reason, route.detail)
+            return False
+        if self.vpn_context != (self.gate.tun_device, route, self.managed_epoch):
+            self.invalidate_path('新连接前检测到代理路径变化 · 重新核验出口')
+            return False
+        return True
+
+    async def _admission_read(self):
+        self.admission_batch = None
+        return await self.checked_entry()
+
+    async def recheck_pool(self):
+        view, gate = self.route_view, self.gate
+        def blocked():
+            return (not gate.ready and not gate.manual and not gate.closed and gate.tun_current()
+                    and gate.upstream_port == UPSTREAM_PORT and self.audit_current()
+                    and (not self.santa_required or self.santa_state()['ok']))
+        if (not view or not self.route_pin or not blocked() or self.rechecking
+                or time.monotonic() < self.next_recheck):
+            return
+        self.rechecking = True
+        self.next_recheck = time.monotonic() + 30
+        self.invalidate_path('复查可信自动切换组 · 等待重新核验出口')
+        try:
+            self.route_note = await asyncio.to_thread(failover.maintain, sys.modules[__name__], view, blocked)
+        except failover.ERRORS as error:
+            self.route_note = (failover.UNSHARED if str(error) == failover.UNSHARED
+                               else '自动切换复查未完成，等待下一轮')
+        finally:
+            self.rechecking = False
+            if self.vpn_wake:
+                self.vpn_wake.set()
+        logger.info('自动切换 · %s', self.route_note)
+
+    async def watch_route(self):
+        while True:
+            await asyncio.sleep(1)
+            gate = self.gate
+            if (gate.manual or gate.upstream_port != UPSTREAM_PORT or not self.backend_available()
+                    or not gate.tun_current()):
+                continue
+            generation = gate.generation
+            route = await self.checked_entry()
+            if generation != gate.generation or gate.manual or not self.backend_available():
+                continue
+            if isinstance(route, ProxyFailure):
+                if gate.ready or gate.vpn_ok or self.vpn_context is not None:
+                    self.invalidate_path(route.reason, route.detail)
+                if self.route_view and not self.route_view.automatic:
+                    await self.recheck_pool()
+            elif self.vpn_context and self.vpn_context != (gate.tun_device, route, self.managed_epoch):
+                self.invalidate_path('自动切换检测到路径变化 · 等待新的出口验证')
 
     async def probe_proxy(self, generation, retry=False):
         started = time.monotonic()
-        route = await entry_probe()
+        route = await self.checked_entry()
         if generation != self.gate.generation:
             return None
         if isinstance(route, ProxyFailure):
@@ -1251,24 +1376,25 @@ class Application:
 
     async def probe_cycle(self, generation, budget):
         failure = await self.probe_proxy(generation)
-        if failure and failure.retryable and self.probe_current(generation):
+        retried = failure and failure.retryable and self.probe_current(generation)
+        if retried:
+            self.route_note = 'HTTPS 握手或响应超时，正在原路径重试'
             action = '保持连接并重试' if self.gate.ready else '保持阻断并自动重试'
             logger.info('%s · %s elapsed_ms=%d · %s · 本轮总预算 %.1fs',
                         failure.reason, failure.detail, self.latency, action, budget)
             failure = await self.probe_proxy(generation, retry=True)
-            if failure is None and self.probe_current(generation) and self.vpn_context is not None:
-                # A slow handshake may span a switch even when no VPN round is due.
-                route = await entry_probe()
-                if generation != self.gate.generation:
-                    return None
-                if isinstance(route, ProxyFailure):
-                    self.invalidate_path(route.reason, route.detail)
-                    return route
-                if self.vpn_context != (self.gate.tun_device, route, self.managed_epoch):
-                    self.invalidate_path('健康重试期间代理路径变化 · 等待重新验证')
-                    return ProxyFailure('代理路径已变化', '旧出口验证已撤销')
-            if failure is None and self.probe_current(generation):
-                logger.info('HTTPS 探测重试成功 · elapsed_ms=%d', self.latency)
+        if failure is None and self.probe_current(generation) and self.vpn_context is not None:
+            route = await self.checked_entry()
+            if generation != self.gate.generation:
+                return None
+            if isinstance(route, ProxyFailure):
+                self.invalidate_path(route.reason, route.detail)
+                return route
+            if self.vpn_context != (self.gate.tun_device, route, self.managed_epoch):
+                self.invalidate_path('健康检测期间代理路径变化 · 等待重新验证')
+                return ProxyFailure('代理路径已变化', '旧出口验证已撤销')
+        if retried and failure is None and self.probe_current(generation):
+            logger.info('HTTPS 探测重试成功 · elapsed_ms=%d', self.latency)
         return failure
 
     async def monitor(self):
@@ -1314,10 +1440,15 @@ class Application:
                         self.invalidate_path(PROXY_EXPIRED, failure.reason + ' · ' + failure.detail)
                 else:
                     self.invalidate_path(failure.reason + ' · 网关已阻断', failure.detail)
+                if failure.retryable and not self.gate.ready:
+                    self.route_note = 'HTTPS 连续超时，保持阻断'
+                    await self.recheck_pool()
             else:
                 self.good += 1
                 if self.firewall_ok and (permitted or (self.good >= 2 and not vpn_check.retryable(self.vpn_result))):
                     self.gate.healthy()
+                    if self.gate.permitted() and not vpn_check.retryable(self.vpn_result):
+                        self.route_note = ''
                     if not permitted and self.gate.permitted():
                         emit('info', message='保护检查已通过，网关转发已恢复')
                 elif not self.firewall_ok and self.good >= 2 and not self.gate.manual:
@@ -1335,7 +1466,7 @@ class Application:
                 await asyncio.sleep(0.5)
                 continue
             generation, device = self.gate.generation, self.gate.tun_device
-            route = await entry_probe()
+            route = await self.checked_entry()
             if generation != self.gate.generation or not self.backend_available():
                 continue
             if isinstance(route, ProxyFailure):
@@ -1364,13 +1495,14 @@ class Application:
                             detail.get('elapsed_ms'), detail.get('detail'), detail.get('cause'))
             if not report.get('ok') and not vpn_check.retryable(report):
                 # Unsafe evidence is applied immediately, without another path RPC.
+                self.route_note = ''
                 self.vpn_result = report
                 self.gate.update_vpn(report)
                 self.good = attempts = 0
                 await asyncio.sleep(vpn_check.RETRY_INTERVAL)
                 continue
             # Do not accept a pooled tunnel result after a node/config change.
-            current_route = await entry_probe()
+            current_route = await self.checked_entry()
             if (generation != self.gate.generation or not self.backend_available()
                     or not self.gate.tun_current() or device != self.gate.tun_device):
                 self.good = 0
@@ -1386,14 +1518,18 @@ class Application:
             temporary = vpn_check.retryable(report)
             attempts = attempts + 1 if temporary else 0
             if temporary:
+                self.route_note = failover.exit_note(report, self.route_view)
                 logger.info('出口查询有界重试 · attempt=%d/%d · previous_valid=%s',
                             attempts, vpn_check.MAX_ATTEMPTS, previous)
                 if attempts >= vpn_check.MAX_ATTEMPTS:
+                    logger.info('专用线路复核 · %s', self.route_note)
                     self.gate.exit_unavailable(
                         '出口查询重试已用尽 · 无法确认出口，保持阻断',
                         '；'.join(str(item.get('detail', '')) for item in report.get('exit', {}).get('diagnostics', [])))
                     self.good = 0
                     attempts = 0
+                    if failover.transport_failure(report):
+                        await self.recheck_pool()
                 elif self.gate.vpn_current():
                     self.vpn_result = dict(report, reason=self.gate.vpn_reason)
             if not previous or not report.get('ok'):
@@ -1648,6 +1784,8 @@ class Application:
                 asyncio.get_running_loop().add_signal_handler(sig, stop_signal, sig)
             tasks = [asyncio.create_task(self.monitor()), asyncio.create_task(self.monitor_tun()), asyncio.create_task(self.monitor_vpn()), asyncio.create_task(self.status_loop()),
                      asyncio.create_task(self.commands()), asyncio.create_task(self.observations.run(self.gate))]
+            if self.route_pin:
+                tasks.append(asyncio.create_task(self.watch_route()))
             if native is not None:
                 tasks.append(asyncio.create_task(self.monitor_external_claude()))
             quit_task = asyncio.create_task(self.quit.wait())

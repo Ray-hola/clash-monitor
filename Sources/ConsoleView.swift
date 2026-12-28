@@ -209,6 +209,17 @@ private struct ProxyDetails: View {
             HStack { Text("代理路径").font(.headline); Spacer(); Indicator(label: model.ready ? "已连接" : "已阻断", ok: model.ready) }
             row("应用网关", model.port > 0 ? "127.0.0.1:\(model.port)" : "等待启动")
             row(model.managed ? "内置 Mihomo" : "Clash 入口", "127.0.0.1:\(model.upstream)")
+            if let mode = model.routeInfo["mode"], let active = model.routeInfo["active"] {
+                row(mode, active)
+                if let members = model.routeInfo["members"] {
+                    Text("最近测速  " + members).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !model.routeNote.isEmpty && !model.manual {
+                Text(model.routeNote).foregroundStyle(.orange).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             row("网络接口", model.tunDevice.isEmpty ? "等待检测" : model.tunDevice)
             row("进程核验", "\(model.auditedProcesses) 个")
             Text(model.tunReason).foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -304,6 +315,10 @@ private struct GatewaySummary: View {
                     Text(model.manual ? "手动恢复并通过检查后，受保护应用才能联网。" : model.reason)
                         .foregroundStyle(.secondary).font(.system(size: 13))
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    if !model.routeNote.isEmpty && !model.manual && model.firewall && model.tun {
+                        Text(model.routeNote).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 TrafficPlot(samples: model.traffic.samples, enabled: model.ready)
                     .frame(minWidth: 210, idealWidth: 275, maxWidth: 310)

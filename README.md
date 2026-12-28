@@ -4,7 +4,7 @@
 
 macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Claude Code CLI 与 Clash Chrome。
 
-[新 Mac 下载完整版（Apple Silicon）](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.1/Clash-Monitor-0.6.1-macOS-arm64-Full.zip) · [所有版本和签名](https://github.com/Ray-hola/clash-monitor/releases/latest) · [安装、权限和依赖说明](docs/INSTALL.md)
+[新 Mac 下载完整版（Apple Silicon）](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.2/Clash-Monitor-0.6.2-macOS-arm64-Full.zip) · [已装 Santa 下载轻量版](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.2/Clash-Monitor-0.6.2-macOS-arm64.zip) · [校验与签名](https://github.com/Ray-hola/clash-monitor/releases/tag/v0.6.2) · [安装、权限和依赖说明](docs/INSTALL.md)
 
 完整版随附 [Santa 2026.11 官方安装包](https://github.com/northpolesec/santa/releases/tag/2026.11)。打开「设置向导」点「安装随附的 Santa」，无需再下载，安装与扩展授权由你在系统窗口确认。已装 Santa 的 Mac 和自动更新可用轻量版。
 
@@ -20,6 +20,20 @@ Clash Monitor 使用本地临时签名，未通过 Apple 公证。联网保护�
 项目原名 Clash for Claude。应用与仓库更名为 Clash Monitor，现有 Application Support/ClashForClaude 数据目录、bundle ID、URL scheme 和 PF 锚点继续沿用，便于兼容既有用户资料。
 
 提供实验性的 Clash Chromium 打包脚本，详情见下文。
+
+## 专用入口与自动切换（0.6.2）
+
+Clash Monitor 使用 `127.0.0.1:7893` 的单独 mixed 入口。它从实际监听配置识别代理组，组名、节点名、服务器地址和应用网关端口均无需写入代码。Clash Verge 中的 GLOBAL 和该入口的选择可以不同。若专用组手选了固定节点，Mihomo 不会替该选择使用同组内未选中的 fallback。
+
+**在新设备上接入可信自动组**
+
+1. 在 Clash Verge 里，给专用入口指向的选择组选中一个 fallback 组。确认它只包含你信任的 2 至 8 个配置内节点，没有直连、额外跳转或外部提供器。检查节点及顺序。应用不会默认信任新订阅。
+2. 在确定配置可信时执行 `/usr/bin/python3 -IB "$HOME/Applications/Clash Monitor.app/Contents/Resources/failover.py" --trust-current-fallback`。只保存组和节点配置的摘要，不保存凭据。新登记在下次启动网关时读取。仅重开控制台不会重载网关。
+3. 「代理」按钮显示节点序号（按 fallback 组顺序）、最近测速和故障信息。测速只用于诊断。Mihomo 负责定期检查和选择候选节点。网关在建立新连接之前、HTTPS 检测前后和运行中复核实际路径。路径改变或隔离、VPN 必检失败时立即撤销旧结果并关闭受保护连接。恢复需要新路径出口必检和连续两次 HTTPS 检查通过。
+
+只有已登记、单独监听、全局代理未引用该组且网关已阻断时，Monitor 才尝试将配置重载后恢复的固定选择改回原自动组。它不会设置 GLOBAL 或写入订阅。连续连接超时后，最多每 30 秒请求一次 Mihomo 复查当前节点，失败再复查备用节点。只使用允许列表内的原有连通性测试地址。限流或测速波动本身不会触发主动换线。手动断网、验证失败、共享组和规则模式都不会触发控制器写入。
+
+已经登记的自动组若更换了成员、服务器或认证参数，网关会保持阻断。确认变更后，选择方便中断的时间从菜单栏停止网关，将 `~/Library/Application Support/ClashForClaude/fallback-v1.sha256` 移到安全位置备份，再选择新自动组、重新登记并启动。正常的同组节点切换无需重新登记。
 
 ## 使用
 
@@ -331,7 +345,8 @@ node tests/test_checks_frontend.cjs
 | Sources/ChecksApp.swift | 内嵌检测视图及受限 WebKit 桥接 |
 | Sources/resident.py、Sources/relay.py | 后台控制通道和分版本连接转发 |
 | Sources/handoff.py、Sources/delivery.py | 受保护下载、更新签名、交接和回滚 |
-| Sources/guard.py | 本地网关、只读检测及启动编排 |
+| Sources/guard.py | 本地网关、路径与出口复核及启动编排 |
+| Sources/failover.py | 专用自动组信任记录、故障识别及受限复查 |
 | Sources/firewall.py | 局部 PF、自检及降权启动 |
 | Sources/status.c、Sources/native_status.py | 读取 Darwin 进程身份和接口地址 |
 | checks-rs/src/listeners.rs | 监听配置复用和文件变化检测 |

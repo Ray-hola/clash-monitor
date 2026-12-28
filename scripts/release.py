@@ -82,7 +82,7 @@ def verify(folder, version, full=False):
         binaries = [contents / 'MacOS' / executable]
         if app == 'Clash Monitor.app':
             for filename in ('guard.py', 'setup_checks.py', 'santa_policy.py', 'Claude Code.command',
-                             'resident.py', 'relay.py', 'delivery.py', 'handoff.py', 'release_signers',
+                             'resident.py', 'relay.py', 'delivery.py', 'handoff.py', 'failover.py', 'release_signers',
                              'monitor_retention.py'):
                 if not (contents / 'Resources' / filename).is_file():
                     raise ValueError('Missing setup dependency: ' + filename)

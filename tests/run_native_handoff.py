@@ -151,7 +151,7 @@ def test(tmp):
         info.write_bytes(plistlib.dumps(metadata))
         shutil.copyfile(tmp/'console', contents/'MacOS/ClashForClaude')
         res = contents/'Resources'
-        for name in ('resident.py', 'handoff.py', 'delivery.py', 'relay.py', 'update_checks.py'):
+        for name in ('resident.py', 'handoff.py', 'delivery.py', 'relay.py', 'update_checks.py', 'failover.py'):
             shutil.copyfile(ROOT / 'Sources' / name, res / name)
         shutil.copyfile(ROOT / 'Sources/guard.py', res / 'gateway_fixture.py')
         (res / 'guard.py').write_text(STUB)
