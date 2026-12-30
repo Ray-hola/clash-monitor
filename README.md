@@ -1,39 +1,52 @@
-# Clash Monitor
+# Claude Monitor（Clash Monitor 0.7.0）
 
 <img src="docs/monitor.png" alt="举着流量监测仪的像素小螃蟹" width="100">
 
-macOS 本地网关，统一保护由 Clash Monitor 启动的 Claude Desktop、Claude Code CLI 与 Clash Chrome。
+macOS 本地网关，统一保护由 Claude Monitor 启动的 Claude Desktop、Claude Code CLI 与 Clash Chrome。
 
-[新 Mac 下载完整版（Apple Silicon）](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.2/Clash-Monitor-0.6.2-macOS-arm64-Full.zip) · [已装 Santa 下载轻量版](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.2/Clash-Monitor-0.6.2-macOS-arm64.zip) · [校验与签名](https://github.com/Ray-hola/clash-monitor/releases/tag/v0.6.2) · [安装、权限和依赖说明](docs/INSTALL.md)
+当前最新已发布版本仍为 **v0.6.2**：[新 Mac 下载完整版（Apple Silicon）](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.2/Clash-Monitor-0.6.2-macOS-arm64-Full.zip) · [已装 Santa 下载轻量版](https://github.com/Ray-hola/clash-monitor/releases/download/v0.6.2/Clash-Monitor-0.6.2-macOS-arm64.zip) · [校验与签名](https://github.com/Ray-hola/clash-monitor/releases/tag/v0.6.2) · [0.7.0 安装与权限说明](docs/INSTALL.md) · [0.7 迁移方案](docs/CLAUDE-MONITOR-0.7-MIGRATION.md) · [M-1 架构裁决](docs/M-1-ARCHITECTURE-DECISIONS.md) · [0.7.0 发布前门禁清单](docs/RELEASE-0.7.0-CHECKLIST.md)
 
 完整版随附 [Santa 2026.11 官方安装包](https://github.com/northpolesec/santa/releases/tag/2026.11)。打开「设置向导」点「安装随附的 Santa」，无需再下载，安装与扩展授权由你在系统窗口确认。已装 Santa 的 Mac 和自动更新可用轻量版。
 
-Clash Monitor 使用本地临时签名，未通过 Apple 公证。联网保护需要现有 Clash Verge Rev、TUN、专用代理入口和系统 Python 3。基础网关可单独运行，拦截签名匹配的外部启动、受管桌面版及内置更新检查依赖 Santa。
+0.7.0 采用 **SwiftUI/AppKit 控制台（`ClashForClaude`）+ Rust/Tokio 常驻网关（`cfc-gateway`）+ Rust 检测后端（`cfc-checks`）+ 统一最小化 root 保护助手（`cm-helper`，静态链接 `Sources/status.c` 原生 `cm_owns_listener`、零 `lsof` fork、零 YAML 解析器）+ 原生 CLI 入口（`cfc-cli`）**。正式发布包运行**零 Python / Ruby / Xcode Command Line Tools 依赖**；程序使用本机临时签名，未通过 Apple 公证，拦截匹配签名的外部直启、受管桌面版与内置更新检查依赖 Santa。
 
 ```
-受保护应用（专用进程身份）→ 本地网关 → 现有 Clash 127.0.0.1:7893 → 代理节点
-                       其他 TCP / UDP / IPv6 出口全部阻断
+受保护应用 (gid = 60000+uid) ──▶ Listener 1A (127.0.0.1:<app_port>, PF 锁组)
+                                    ├─ 外部模式 (0.7.0 默认): 127.0.0.1:7893  → Clash Verge Rev · TUN
+                                    └─ 内置模式 (0.7.0 实验性): 127.0.0.1:17893 → 内置 Mihomo (nobody + 256-bit 会话鉴权)
+控制台 / 扩展 / 内部探针 ──▶ console-v2.sock / proxy-panel.sock / Listener 1B ──▶ cfc-gateway ──▶ 一次性 helper.sock ──▶ cm-helper (root)
 ```
 
-主程序连接现有 Clash Verge / Mihomo。请先启用 TUN，并配置仅监听 127.0.0.1:7893、固定指向纯代理组的 mixed listener。此项目不包含代理订阅、节点凭据、Chromium 或 Mihomo 二进制。
+0.7.0 默认保留 **外部 Clash Verge Rev · TUN**（`127.0.0.1:7893` + 五项 VPN 必检），0.6.2 老用户升级后永不自动切换；新用户或按需测试可在「设置向导」或「代理」页显式启用 **实验性内置 Mihomo · 应用专用**（`127.0.0.1:17893`，支持离线 YAML / `vless://` / `trojan://` 导入与两档显式引导 DNS，不支持远程订阅 URL，且在通过 [M-1 实机抓包 Gate 2](docs/RELEASE-0.7.0-CHECKLIST.md) 前不替代外部 TUN 成为默认）。无论内置或外部模式均**不承诺全协议、任意进程零泄漏**，内置模式无系统 TUN，受管应用通过 `mDNSResponder`/`trustd` 发出的系统级请求及 ICMP 为已知未覆盖边界。
 
-项目原名 Clash for Claude。应用与仓库更名为 Clash Monitor，现有 Application Support/ClashForClaude 数据目录、bundle ID、URL scheme 和 PF 锚点继续沿用，便于兼容既有用户资料。
+此项目不包含代理订阅、节点凭据或 Chromium；0.7.0 Release 成品包将随附固定版本 arm64 Mihomo（`Contents/Helpers/mihomo`，GPLv3）并在同一 Release 下同步提供 GPLv3 §6(d) 对应源码归档。为兼容既有用户资料与 Dock/CLI 入口，0.7.0 先统一用户可见显示名为 **Claude Monitor**，沿用 `Clash Monitor.app` 等磁盘包名、`~/Library/Application Support/ClashForClaude` 数据目录、`local.clashforclaude.*` Bundle ID、`clashforclaude://` 与 PF 锚点 `com.apple/clashforclaude-<uid>`。
+
+### 0.7.0、0.8.0 与明确不做（Non-Goals）边界
+
+- **0.7.0（当前迁移版本）**：零 Python / Ruby 运行时常驻网关（`cfc-gateway`）、检测后端（`cfc-checks`）、统一保护助手（`cm-helper`）与 CLI（`cfc-cli`）；保留外部 Clash Verge Rev · TUN 默认路线与五项 VPN 必检；提供实验性 opt-in 内置 Mihomo（仅支持离线 YAML、`vless://`、`trojan://` 与显式本机 Verge 配置迁移）、Config Digest V2 可信自动切换、单节点延迟探测与配置回滚。
+- **0.8.0（后续版本范围）**：远程 `http(s)://` 订阅 URL 导入（0.7.0 在预览阶段统一拒绝并返回 `E_SUBSCRIPTION_UNSUPPORTED_IN_0_7`）、订阅定时刷新与差异审核（diff）界面、扩展更多代理协议、节点可用率/延迟历史折线图、检测页 `ChecksWeb` 原生化，以及物理 `.app` 文件名、数据目录与仓库改名迁移。
+- **明确不做（Non-Goals）**：运行时下载或切换任意 Mihomo 内核版本、完整 Clash 规则编辑器、宿主机系统代理接管或内置模式开启系统 TUN 自动路由、复杂地理分流规则、第三方脚本执行（`script` / 外部 `provider` / `external-ui`）、虚拟机隔离，或要求申请付费 Apple 开发者账号。
 
 提供实验性的 Clash Chromium 打包脚本，详情见下文。
 
-## 专用入口与自动切换（0.6.2）
+## 专用入口与可信自动切换（0.7.0 / 0.6.2 兼容）
 
-Clash Monitor 使用 `127.0.0.1:7893` 的单独 mixed 入口。它从实际监听配置识别代理组，组名、节点名、服务器地址和应用网关端口均无需写入代码。Clash Verge 中的 GLOBAL 和该入口的选择可以不同。若专用组手选了固定节点，Mihomo 不会替该选择使用同组内未选中的 fallback。
+外部 TUN 模式下，Claude Monitor（Clash Monitor）使用 `127.0.0.1:7893` 的单独 mixed 入口；它从实际监听配置识别代理组，组名、节点名、服务器地址和应用网关端口均无需写入代码。Clash Verge 中的 GLOBAL 和该入口的选择可以不同。若专用组手选了固定节点，Mihomo 不会替该选择使用同组内未选中的 fallback。
 
-**在新设备上接入可信自动组**
+**在 0.7.0 接入或迁移可信自动切换组（Config Digest V2，零 Python / Ruby）**
 
-1. 在 Clash Verge 里，给专用入口指向的选择组选中一个 fallback 组。确认它只包含你信任的 2 至 8 个配置内节点，没有直连、额外跳转或外部提供器。检查节点及顺序。应用不会默认信任新订阅。
-2. 在确定配置可信时执行 `/usr/bin/python3 -IB "$HOME/Applications/Clash Monitor.app/Contents/Resources/failover.py" --trust-current-fallback`。只保存组和节点配置的摘要，不保存凭据。新登记在下次启动网关时读取。仅重开控制台不会重载网关。
-3. 「代理」按钮显示节点序号（按 fallback 组顺序）、最近测速和故障信息。测速只用于诊断。Mihomo 负责定期检查和选择候选节点。网关在建立新连接之前、HTTPS 检测前后和运行中复核实际路径。路径改变或隔离、VPN 必检失败时立即撤销旧结果并关闭受保护连接。恢复需要新路径出口必检和连续两次 HTTPS 检查通过。
+1. 在外部 Clash Verge 里，给专用入口指向的选择组选中一个 fallback 组（内置模式则在「代理」页选择/导入配置）。确认它只包含你信任的 2 至 8 个配置内节点，没有直连、额外跳转或外部提供器，核对节点及顺序；应用不会默认信任新订阅。
+2. 在控制台打开 **「代理 → 可信自动切换组」** 核对节点与顺序并点击 **「确认并信任当前自动组…」**（由 `cfc-gateway` 写入 `fallback-v2.sha256`；内置模式使用独立登记文件 `managed-fallback-v2.sha256`）。仅保存组和节点配置的摘要，不保存凭据；0.7.0 `.app` 包不再包含 `failover.py`，0.6.2 老用户原有的 `fallback-v1.sha256` 会在升级后首次验证时由内置 Rust 兼容校验器自动单向升级为 V2。
+3. 「代理」页及工具栏浮层显示节点序号（按 fallback 组顺序）、最近单节点测速和故障信息。测速只用于诊断。网关在建立新连接之前、HTTPS 检测前后和运行中复核实际路径。路径改变或隔离、VPN 必检失败时立即撤销旧结果并关闭受保护连接。恢复需要新路径出口必检和连续两次 HTTPS 检查通过。
 
-只有已登记、单独监听、全局代理未引用该组且网关已阻断时，Monitor 才尝试将配置重载后恢复的固定选择改回原自动组。它不会设置 GLOBAL 或写入订阅。连续连接超时后，最多每 30 秒请求一次 Mihomo 复查当前节点，失败再复查备用节点。只使用允许列表内的原有连通性测试地址。限流或测速波动本身不会触发主动换线。手动断网、验证失败、共享组和规则模式都不会触发控制器写入。
+**专用入口回到固定节点时**，网关先阻断并复核原有的可信记录。当前源码和本机修复版区分两种情况，GitHub 已发布的 0.6.2 尚未包含这项修复。
 
-已经登记的自动组若更换了成员、服务器或认证参数，网关会保持阻断。确认变更后，选择方便中断的时间从菜单栏停止网关，将 `~/Library/Application Support/ClashForClaude/fallback-v1.sha256` 移到安全位置备份，再选择新自动组、重新登记并启动。正常的同组节点切换无需重新登记。
+- 若 `GLOBAL → 自动切换`，且 `7893 → Proxy` 中的 `Proxy` 仍为独立选择器，允许将它恢复为 `Proxy → 自动切换`。写入目标仅为专用选择器，不修改 `GLOBAL`、共享自动组或订阅。示例中的组名由实际配置确定。
+- 若 `GLOBAL → Proxy`，或有其他组、跳转代理引用专用选择器，保持只读。多监听、规则模式、手动断网、可信记录不匹配或隔离检查失败时也不会自动写入。
+
+自动复核至少间隔 30 秒。恢复操作会回读选择器和全局选择，重新验证出口与 HTTPS 后才放行。限流或测速波动本身不会触发主动换线。
+
+已经登记的自动组若更换了成员、服务器或认证参数，网关会保持阻断。确认变更后，选择方便中断的时间从菜单栏停止网关（若使用外部模式并需手动重选，可在停止网关后备份或移除 `~/Library/Application Support/ClashForClaude/fallback-v2.sha256` 及历史 `fallback-v1.sha256`），再在控制台「代理」页重新确认并信任新自动组。正常的同组节点切换无需重新登记。
 
 ## 使用
 
@@ -219,13 +232,13 @@ IPinfo 等来源返回 HTTP 429 后，按来源独立退避 60、120、240、480
 
 浏览器工具栏的「代理」按钮打开内置页面。**代理组**显示当前 Clash 的代理组、选中节点和已有延迟记录，并支持切换手动选择组。**保护与日志**显示 TUN、VPN 必检和最近的网关日志，提供立即断网与重新检测。两页通过本地消息接口工作，网页流量被阻断时也可使用。切换会更新共用的 Clash 代理组，仍受专用入口校验约束。
 
-### 内置 Mihomo
+### 内置 Mihomo（0.7.0 原生 `cm-helper` 监管 · 实验性 opt-in）
 
-首次升级请关闭之前由旧网关启动的受保护应用及控制台。打开 Clash Chromium 后按 macOS 提示授权。首次启动从本机已生效的 Clash 配置导入节点、代理组和规则，并在 `~/Library/Application Support/ClashChromium/mihomo-profile.json` 保存权限为 `0600` 的副本。节点切换由内置 Mihomo 处理，并保存到私有选择文件。
+0.7.0 将内置 Mihomo 从早期 `CFC_MIHOMO_BUNDLE` / `ClashChromium/mihomo-profile.json` 原型彻底重构为原生受管模式，不再自动扫描或隐式切换已有用户，须在「设置向导」或「代理」页显式启用并确认边界披露。配置通过「代理」页的离线预览确认流程导入（仅本地 YAML、`vless://` / `trojan://` 或一次性显式迁移本机 Verge 配置），由 `cfc-gateway` 与 `cm-helper` 写入最小化 JSON 配置并在 `nobody` 身份下监管运行。
 
-内置 Mihomo 在 `127.0.0.1:17893` 运行 GLOBAL 模式和固定代理组。受保护进程只能连接独立的本地网关端口，UDP、IPv6 直连和其他本地端口由专用组规则阻断。随附内核关闭 TUN 和自动路由，系统路由、DNS 设置和系统代理由原有程序管理。网站 DNS 经代理，节点本身的域名通过独立的加密 DNS 解析。代理路径、出口、应用隔离和 HTTPS 必检通过后才允许访问网络。节点变化、内核退出、防火墙规则变化或监督进程失联会使旧放行结果失效。停止网关时，管理进程停止内核并清理运行目录。
+内置 Mihomo 在 `127.0.0.1:17893` 仅监听回环并强制 256-bit 会话凭据鉴权（`V0_zero_geo`，不携带外部 Geo 数据库）。受保护进程只能通过 `cfc-gateway` 专用端口出站，UDP、IPv6 直连和其他本地端口由专用组 PF 规则阻断。随附内核关闭 TUN、自动路由与系统代理写入，不接管宿主机流量。网站 DNS 经代理远端解析，域名型节点自身的引导解析须在两档显式策略（`ip_only` / `explicit_doh`）中选择且不可达时 fail-closed。节点变化、内核退出、防火墙规则变化或助手失联会立即撤销放行租约，停止网关时 `cm-helper` 终止内核进程组并清理运行时目录。
 
-构建时提供 Apple Silicon `Chromium.app`，并把 Mihomo 可执行文件、许可证、来源说明和四个地理数据库放入同一目录。使用 `CFC_CHROMIUM_APP=/path/to/Chromium.app CFC_MIHOMO_BUNDLE=/path/to/mihomo-bundle bash build.sh`，改用 `bash install.sh` 可同时安装控制台和浏览器入口。打包脚本会在需要时为随附副本添加本机签名。上游 Chromium snapshot 供原型验证使用，更新引擎需要重新打包。
+构建包含内置 Mihomo 的 0.7.0 应用包时，按 [0.7.0 发布前门禁清单](docs/RELEASE-0.7.0-CHECKLIST.md) 定稿 `scripts/mihomo-pin.json`（及根目录 `LICENSE`）后，传入 `CFC_MIHOMO_DIR=/path/to/pinned-mihomo-dir bash build.sh`（正式发布使用 `/usr/bin/python3 -IB scripts/release.py --sign --with-mihomo /path/to/pinned-mihomo-dir`），`build.sh` 会将 `mihomo` 嵌入 `Contents/Helpers/mihomo` 并在编译期把签名摘要钉死到 `cm-helper`。若另需实验性的 Clash Chromium 浏览器封装，可独立设置 `CFC_CHROMIUM_APP=/path/to/Chromium.app`（与内置 Mihomo 解耦）。
 
 ## VPN 强制启动门禁（0.5.0 · Rust）
 
@@ -239,7 +252,7 @@ IPinfo 等来源返回 HTTP 429 后，按来源独立退避 60、120、240、480
 
 启动器在管理员授权和防火墙自检后，再运行一次不带特权的用户会话检查；检查未通过时不会创建应用进程。检查后再次核对实际 TUN 和专用代理路径。0.5.12 后台检查完成后间隔 8 秒重检，成功结果最多有效 45 秒。仅出口查询暂时不可用、其余四项通过且上次结果仍有效时，保留连接并在 1 秒后重试一次；失败不续期，重试用尽或过期时阻断。明确不安全的出口、证书验证失败、TUN / 代理路径或其他必检失败仍立即阻断。首次启动没有成功记录时保持阻断。TUN 另按原有快速监测逻辑处理，VPN 的定期检查不替代它。详见 [出口查询与恢复](docs/EXIT-RECOVERY.md)。
 
-五项检查在随 App 打包的原生 Rust 后端 `Contents/MacOS/cfc-checks` 中执行，使用 Tokio / reqwest 与 macOS TLS 信任库。无需 Python 检测依赖、httpx、API Key 或 --live 收费调用。出口与连通探测经专用 Clash 入口进行，应用网关在检查通过前保持阻断，避免“先开放网关才能检查”的依赖循环。运行的是 checks-rs 中的 Rust 实现；Sources/vpn_check.py 仅保留调用桥接和应用环境构造，Rust 不可用或返回不完整结果时拒绝启动，没有旧检测逻辑回退。
+五项检查在随 App 打包的原生 Rust 后端 `Contents/MacOS/cfc-checks` 中执行，使用 Tokio / reqwest 与 macOS TLS 信任库。无需 Python 检测依赖、httpx、API Key 或 --live 收费调用。出口与连通探测经专用 Clash 入口进行，应用网关在检查通过前保持阻断，避免“先开放网关才能检查”的依赖循环。0.7.0 由 `cfc-gateway` 与控制台直接调用 `cfc-checks`（运行时零 Python 依赖；`Sources/vpn_check.py` 仅保留于源码仓库供 0.6.2 基线回归测试使用，不打包进 `.app`），`cfc-checks` 不可用或返回不完整结果时拒绝放行，没有旧检测逻辑回退。
 
 此条件检查“境外公网出口”，不等于验证 Anthropic 的全部服务地区、账号或模型权限。Finder/CLI 直接启动原版程序的系统级拦截限制仍按下文保护范围说明。
 
@@ -286,7 +299,7 @@ Dock 原有 Claude 项已原位指向 `~/Applications/Claude Gateway.app`，显�
 - 降权前清空附加组，设置专用真实、有效组身份，再切回当前普通用户；应用不以 root 运行。
 - 局部 PF 锚点只允许该组连接指定网关的 IPv4 回环 TCP 端口，其余 TCP/UDP（含 IPv6、DNS、QUIC、其他本地代理）阻断。
 - 每次启用、启动前实际自检：网关可达，对照本地端口不可达，IPv6 与 UDP 被阻断，切回 staff / root 的尝试失败，子进程继承限制。自检失败拒绝启动。
-- 用新的 Python 解释器降权和执行应用，执行确认管道及进程真实/有效组、进程状态、可执行文件共同验证启动，避免把立即退出的应用显示成保护中。
+- 用原生 `cm-helper`（静态链接 `Sources/status.c`）与 `cfc-cli` 降权和执行受保护应用（零 Python 运行时依赖），通过 `LOCAL_PEERTOKEN` 握手、执行确认管道及进程真实/有效组、进程状态、可执行文件共同验证启动，避免把立即退出的应用显示成保护中。
 - 网关关闭或崩溃后，系统规则保留，受保护进程不能改连 Clash 7893 或其他出口。修改应用代理设置不会移除这些规则。
 - 保留 Chrome / Electron 原有沙箱，没有使用 `--no-sandbox`。
 
@@ -314,49 +327,51 @@ Dock 原有 Claude 项已原位指向 `~/Applications/Claude Gateway.app`，显�
 
 ## 构建与验证
 
+构建与测试需在 Apple Silicon Mac 上设置与当前编译器匹配的 `SDKROOT`；若 `cargo` 不在默认 `PATH` 中，请先加上 `export PATH="$HOME/.cargo/bin:$PATH"`（`build.sh` 与 `scripts/release.py` 也支持 `CARGO` 环境变量）。全部 Rust 工作区（`checks-rs`、`gateway-rs`、`helper-rs`）均使用 `checks-rs/Cargo.lock` 中已离线缓存的精确锁定版本（`--offline --locked`，不发起 crates.io 外网请求）。注意 `tests/test_m4_bundle_and_070.py`（包含在 `unittest discover -s tests` 中）校验 `build/*.app` 产物，运行完整 Python 测试集前请先执行 `bash build.sh`：
+
 ```sh
-export SDKROOT="$(bash scripts/macos-sdk.sh)" MACOSX_DEPLOYMENT_TARGET=13.0
-cargo fetch --locked --manifest-path checks-rs/Cargo.toml
-bash build.sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export SDKROOT="$(/bin/bash scripts/macos-sdk.sh)" MACOSX_DEPLOYMENT_TARGET=13.0
 cargo test --release --offline --locked --manifest-path checks-rs/Cargo.toml
+cargo test --release --offline --locked --manifest-path gateway-rs/Cargo.toml
+cargo test --release --offline --locked --manifest-path helper-rs/Cargo.toml
+bash build.sh
+/usr/bin/python3 -IB tests/compare_gateway.py
 /usr/bin/python3 -m unittest discover -s tests -v
+/usr/bin/python3 -IB scripts/verify-062-handoff.py --json
 /usr/bin/python3 -IB tests/run_setup_flow.py
 /usr/bin/python3 -IB tests/run_handoff.py
 /usr/bin/python3 -IB tests/run_native_handoff.py
 node tests/test_checks_frontend.cjs
 ```
 
-需要更新本机应用时，执行 `bash install.sh`。上面的构建与回归命令不会替换正在运行的应用。
+需要更新本机测试应用时，执行 `bash build.sh` 或 `bash install.sh`（注意：上述离线编译与单测命令不会替换正在运行的应用；当前过渡期内仓库仍保留 `Sources/*.py` 以运行 0.6.2 基线回归及 `tests/compare_gateway.py` 跨语言对照，0.7.0 零 Python 打包由 `build.sh` 在成品 `build/Clash Monitor.app` 中省略 `.py` 文件并接入原生二进制）。
 
-发布维护者可以在依赖缓存和 Rust 标准库版权文档就绪后，在干净的 Git 工作区运行 `/usr/bin/python3 -IB scripts/release.py`。脚本从当前提交重新构建，默认打包三个应用、安装说明、源码标识和依赖声明。它跳过本机 Claude 图标，排除可选的 Chromium 与 Mihomo，解压验证签名、版本和架构后，在 `build/releases/<提交号>/` 输出 ZIP 和 SHA-256 清单。脚本不会安装或上传。需要供自动更新使用时运行 `/usr/bin/python3 -IB scripts/release.py --sign`，使用仓库外的专用发布私钥签署清单并自动核验。发布 ZIP、`SHA256SUMS.txt` 和 `SHA256SUMS.txt.sig`。未签名的版本不能自动安装。不要上传签名私钥。
+发布维护者可以在依赖缓存与 Rust 标准库版权文档就绪后，在干净的 Git 工作区运行 `/usr/bin/python3 -IB scripts/release.py`（需要签名时加 `--sign`，附带 Santa 官方包加 `--with-santa 目录路径`）。脚本从当前提交重新构建，生成 ZIP 与独立 `SHA256SUMS*.txt` 清单，不会自动安装或上传。**0.7.0 正式发布前仍需完成的主仓库 `LICENSE` 裁决、固定版 arm64 Mihomo `--with-mihomo` GPLv3 §6(d) 源码归档构建、隔离机 M-1 Gate 1/2 `sudo tcpdump` + `geo-check`/`zip-budget` 与 72 小时浸泡测试，详见 [0.7.0 发布前门禁清单](docs/RELEASE-0.7.0-CHECKLIST.md)。**
 
-如需同时构建完整版，将 [santa-2026.11.pkg](https://github.com/northpolesec/santa/releases/tag/2026.11) 和同一标签下 [Source/gui/Resources](https://github.com/northpolesec/santa/tree/2026.11/Source/gui/Resources) 中的 `SantaLicense.txt`、`ThirdPartyLicenses.txt` 放在同一目录。运行 `/usr/bin/python3 -IB scripts/release.py --sign --with-santa 目录路径`。脚本核对三份文件的摘要、官方安装包的签名和 macOS 安全评估，保留原始安装包。额外发布 `-Full.zip`、`SHA256SUMS-Full.txt` 和 `SHA256SUMS-Full.txt.sig`。可用 `/usr/bin/python3 -IB tests/run_setup_flow.py --santa-pkg 安装包路径` 测试首次启动和损坏拦截。
-
-检测后端使用 Rust，原生界面使用 SwiftUI / WebKit，网关与 PF 启动器保留 Python 3 / Ruby YAML 实现；当前构建目标为 Apple Silicon，SDK 默认优先使用已验证的 macOS 26.5，未安装时从 Xcode Command Line Tools 自动选择，也可通过 SDKROOT 指定与本机编译器匹配的版本。首次构建需要 Rust / Cargo、Xcode Command Line Tools、Python 3 与 Ruby，并需先运行 cargo fetch 下载依赖；build.sh 使用本地依赖缓存离线构建。安装前备份旧 App，不自动关闭用户应用或更换浏览器入口。
+原生控制台使用 SwiftUI / AppKit / WebKit，网关、检测与保护助手使用 Rust（`gateway-rs`、`checks-rs`、`helper-rs`），并静态/动态提供 `Sources/status.c` 原生 Darwin 监听与对端核验接口；当前构建目标为 Apple Silicon（`arm64-apple-macosx13.0`），SDK 默认优先使用 `scripts/macos-sdk.sh` 检测的已验证版本，也可通过 `SDKROOT` 指定。首次离线准备依赖缓存时需预先执行 `cargo fetch --locked --manifest-path checks-rs/Cargo.toml`。安装脚本会在替换前备份旧 App，不自动关闭用户应用或更换浏览器入口。
 
 实际内核隔离自检使用另一组身份及另一局部锚点，结束后仅清理测试锚点，不清空全局规则。真实 Chrome 验证使用临时资料目录，不动原有窗口与登录资料。
 
 | 文件 | 用途 |
 | --- | --- |
-| Sources/App.swift | 原生窗口及菜单栏 |
-| checks-rs/src/ | Rust 五项必检、HTTPS 检测和结果持久化 |
+| Sources/App.swift | 原生窗口、菜单栏与网关连接客户端 |
+| gateway-rs/src/ | 0.7.0 Rust 常驻网关、策略状态机、Tokio 围栏转发、Digest V2 与 `console-v2.sock` |
+| helper-rs/src/ | 0.7.0 统一最小化 root 保护助手（PF/进程/Santa 审计与内置内核监管，零 YAML 解析器） |
+| checks-rs/src/ | Rust 五项必检、HTTPS 检测、监听配置复用和结果持久化 |
 | Sources/ConsoleView.swift | 控制台各页面和持久保留的检测区域 |
-| Sources/Setup.swift、Sources/setup_checks.py | 首次设置、依赖与权限诊断、快捷入口检查 |
+| Sources/Setup.swift | 首次设置、原生组件与权限诊断、快捷入口检查 |
 | Sources/ChecksApp.swift | 内嵌检测视图及受限 WebKit 桥接 |
-| Sources/resident.py、Sources/relay.py | 后台控制通道和分版本连接转发 |
-| Sources/handoff.py、Sources/delivery.py | 受保护下载、更新签名、交接和回滚 |
-| Sources/guard.py | 本地网关、路径与出口复核及启动编排 |
-| Sources/failover.py | 专用自动组信任记录、故障识别及受限复查 |
-| Sources/firewall.py | 局部 PF、自检及降权启动 |
-| Sources/status.c、Sources/native_status.py | 读取 Darwin 进程身份和接口地址 |
-| checks-rs/src/listeners.rs | 监听配置复用和文件变化检测 |
-| Sources/firewall_watch.py | 会话内只读 PF 与进程身份监测、私有通信通道 |
-| tests/test_guard.py | 网关断网、恢复、竞态及路径验证 |
+| Sources/status.c | Darwin 进程身份、接口地址、`cm_owns_listener` 与 `cm_peer_audit_info` |
+| Sources/*.py（0.6.2 基线保留） | 0.6.2 网关/更新/自动切换对照参考实现（供回归测试与 `compare_gateway.py` 使用，0.7.0 运行时包不打包 `.py`） |
+| tests/compare_gateway.py、tests/fixtures/gateway/ | 0.6.2 Python 与 0.7.0 Rust `PolicyEngine` 确定性跨语言对照测试 |
+| scripts/m1_verify_dns_and_geo.py | M-1 DNS/ICMP 抓包计划分析、离线 Geo 裁剪检查与轻量 ZIP 预算校验 |
+| docs/RELEASE-0.7.0-CHECKLIST.md | 0.7.0 公开打标前人工裁决、GPLv3 §6 与隔离机硬件门禁清单 |
 | ~/Library/Application Support/ClashForClaude/applications.log | 应用启动日志 |
 | ~/Library/Application Support/ClashForClaude/gateway.log | 网关阻断、失败阶段、错误码和重试结果，日志自动轮转 |
 | ~/Library/Application Support/ClashForClaude/backups/ | 历次 App 备份 |
 
-旧版本曾保存节点配置于 Support/runtime；0.3 不读取该目录，不启动其中内核。旧备份予以保留供恢复。
+旧版本曾保存节点配置于 Support/runtime；0.3 起不读取该目录，不启动其中内核。旧备份予以保留供恢复。
 
 ## 卸载
 
@@ -372,4 +387,4 @@ sudo /sbin/pfctl -a "com.apple/clashforclaude-$(id -u)" -F rules
 
 ## 源码范围
 
-本仓库包含应用源码、构建及安装脚本、测试与依赖锁文件。本机诊断记录、用户资料、代理配置和构建产物不进入版本控制。当前未指定开源许可证。
+本仓库包含应用源码、构建及安装脚本、测试与依赖锁文件。本机诊断记录、用户资料、代理配置和构建产物不进入版本控制。**当前主仓库尚未指定开源许可证（未创建根目录 `LICENSE`）**；随 0.7.0 成品包分发 GPLv3 Mihomo 前须按 [0.7.0 发布前门禁清单](docs/RELEASE-0.7.0-CHECKLIST.md) 完成许可证裁决并提交。

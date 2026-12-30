@@ -1,0 +1,560 @@
+--- a/Sources/App.swift
++++ b/Sources/App.swift
+@@ -1,3 +1,4 @@
++import Combine
+ import SwiftUI
+ import AppKit
+ 
+@@ -97,6 +98,43 @@
+     }
+ }
+ 
++// Throughput is sampled even when the dashboard is hidden. Only its own
++// visible view observes these changes. Security state stays on GuardModel.
++@MainActor final class TrafficMetrics: ObservableObject {
++    @Published private var revision: UInt = 0
++    private(set) var window = TrafficWindow()
++    private(set) var latency = 0
++    private(set) var connections = 0
++    private(set) var upload = 0
++    private(set) var download = 0
++    private var refreshPending = false
++
++    func record(_ value: [String: Any], visible: Bool, now: TimeInterval) {
++        let ms = value["latency"] as? Int ?? 0
++        let count = value["connections"] as? Int ?? 0
++        let up = value["upload"] as? Int ?? 0
++        let down = value["download"] as? Int ?? 0
++        // Once the last nonzero sample ages out the visible trace becomes
++        // a stationary line. Preserve all samples for the next redraw.
++        let before = window.samples.count
++        let scrolling = window.samples.contains { $0.incoming != 0 || $0.outgoing != 0 }
++        window.record(time: now, down: down, up: up)
++        refreshPending = refreshPending || scrolling || before < 2 || window.samples.count < 2
++            || latency != ms || connections != count || up != upload || down != download
++        latency = ms
++        connections = count
++        upload = up
++        download = down
++        if visible { refresh() }
++    }
++
++    func refresh() {
++        guard refreshPending else { return }
++        refreshPending = false
++        revision &+= 1
++    }
++}
++
+ @MainActor final class GuardModel: ObservableObject {
+     @Published var ready = false
+     @Published var manual = false
+@@ -131,7 +169,7 @@
+             send("update-interval", target: String(interval))
+         }
+     }
+-    @Published var traffic = TrafficWindow()
++    let traffic = TrafficMetrics()
+     var canCheck: Bool { ready && firewall && santaOK && !authorizing && !fatal }
+     var updateCount: Int { [desktopUpdate, monitorUpdate].filter { $0.phase == "available" }.count }
+     var updateBusy: Bool { desktopUpdate.busy || monitorUpdate.busy || switching }
+@@ -168,10 +206,6 @@
+     @Published var upstream = 7893
+     @Published var routeInfo = [String: String]()
+     @Published var routeNote = ""
+-    @Published var latency = 0
+-    @Published var connections = 0
+-    @Published var upload = 0
+-    @Published var download = 0
+     @Published var port = 0
+     @Published var vpnReady = false
+     var vpnRetrying: Bool { vpnReady && vpnReason.hasPrefix("出口查询暂时不可用") }
+@@ -278,6 +312,12 @@
+         resident = Bundle.main.bundleURL.pathExtension == "app"
+         p.arguments = (resident ? ["-IB", "-u", script, "--attach"] : ["-B", "-u", script]) +
+             (CommandLine.arguments.contains("--verify-isolation") ? ["--verify-isolation"] : [])
++        let existingOnly = resident && CommandLine.arguments.contains("--existing-console")
++        if existingOnly {
++            var environment = ProcessInfo.processInfo.environment
++            environment["CFC_EXISTING_ONLY"] = "1"
++            p.environment = environment
++        }
+         p.standardInput = input
+         p.standardOutput = output
+         p.standardError = FileHandle.nullDevice
+@@ -307,6 +347,10 @@
+             if resident { send("auto-upgrade", target: autoUpgrade ? "on" : "off") }
+             send("update-interval", target: String(interval))
+             refreshSetup()
++            if existingOnly {
++                showSetupIfNeeded()
++                return
++            }
+             // Fresh installs may enroll Santa and prepare PF with one administrator prompt.
+             // Existing and explicit launches retain their original automatic self-check.
+             if CommandLine.arguments.contains("--enable-santa") { send("santa") }
+@@ -388,11 +432,8 @@
+                 update(\.upstream, d["upstream"] as? Int ?? 7893)
+                 update(\.routeInfo, d["route"] as? [String: String] ?? [:])
+                 update(\.routeNote, d["route_note"] as? String ?? "")
+-                update(\.latency, d["latency"] as? Int ?? 0)
+-                update(\.connections, d["connections"] as? Int ?? 0)
+-                update(\.upload, d["upload"] as? Int ?? 0)
+-                update(\.download, d["download"] as? Int ?? 0)
+-                traffic.record(time: Date.timeIntervalSinceReferenceDate, down: download, up: upload)
++                let dashboardVisible = selectedPage == .protection && NSApp.occlusionState.contains(.visible)
++                traffic.record(d, visible: dashboardVisible, now: Date.timeIntervalSinceReferenceDate)
+                 update(\.port, d["port"] as? Int ?? 0)
+                 update(\.vpnReady, d["vpn"] as? Bool ?? false)
+                 if let report = d["vpn_result"] as? [String: Any] {
+--- a/Sources/ConsoleView.swift
++++ b/Sources/ConsoleView.swift
+@@ -290,6 +290,7 @@
+ }
+ 
+ private struct GatewaySummary: View {
++    @ObservedObject var traffic: TrafficMetrics
+     @ObservedObject var model: GuardModel
+     private var title: String {
+         if model.fatal { return "网关未就绪" }
+@@ -320,14 +321,17 @@
+                             .fixedSize(horizontal: false, vertical: true)
+                     }
+                 }.frame(maxWidth: .infinity, alignment: .leading)
+-                TrafficPlot(samples: model.traffic.samples, enabled: model.ready)
++                TrafficPlot(samples: traffic.window.samples, enabled: model.ready)
++                    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeOcclusionStateNotification)) { _ in
++                        if NSApp.occlusionState.contains(.visible) { traffic.refresh() }
++                    }
+                     .frame(minWidth: 210, idealWidth: 275, maxWidth: 310)
+             }
+             HStack(spacing: 0) {
+                 metric("网关端口", model.port > 0 ? String(model.port) : "—", "point.3.connected.trianglepath.dotted")
+-                metric("检测耗时", model.ready && model.latency > 0 ? "\(model.latency) ms" : "—", "timer")
+-                metric("活动连接", String(model.connections), "link")
+-                metric("累计转发", ByteCountFormatter.string(fromByteCount: Int64(model.upload + model.download),
++                metric("检测耗时", model.ready && traffic.latency > 0 ? "\(traffic.latency) ms" : "—", "timer")
++                metric("活动连接", String(traffic.connections), "link")
++                metric("累计转发", ByteCountFormatter.string(fromByteCount: Int64(traffic.upload + traffic.download),
+                                                             countStyle: .binary), "arrow.up.arrow.down")
+             }
+         }
+@@ -495,7 +499,7 @@
+     var body: some View {
+         ScrollView {
+             VStack(alignment: .leading, spacing: ConsoleLayout.sectionGap) {
+-                GatewaySummary(model: model)
++                GatewaySummary(traffic: model.traffic, model: model)
+                 if let warning = model.scopeWarning {
+                     Label(warning, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                         .font(.callout).fixedSize(horizontal: false, vertical: true)
+--- a/Sources/firewall_watch.py
++++ b/Sources/firewall_watch.py
+@@ -9,6 +9,8 @@
+ import os
+ import pathlib
+ import pwd
++import re
++import threading
+ import secrets
+ import select
+ import socket
+@@ -95,24 +97,58 @@
+     """Only a timeout from a read-only PF command qualifies for one resample."""
+ 
+ 
+-def _read_pf(args, expected):
++_pf_reader = getattr(native.lib, 'cm_pf_read', None) if native is not None else None
++_pf_buffers = threading.local()
++if _pf_reader is not None:
++    _pf_reader.argtypes = (ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
++    _pf_reader.restype = ctypes.c_int
++
++
++def _pf_output(args):
++    reason = 'PF 状态查询失败 ' + ' '.join(args)
++    uid = 0
++    if args == ('-s', 'info'):
++        index = 0
++    elif args == ('-sr',):
++        index = 1
++    elif (len(args) == 3 and args[0] == '-a' and args[2] == '-sr'
++          and re.fullmatch(r'com[.]apple/clashforclaude-[1-9][0-9]{0,3}', args[1])):
++        index = 2
++        uid = int(args[1].rsplit('-', 1)[1])
++    else:
++        index = None
++    if _pf_reader is not None and index is not None and uid < 5000:
++        if not hasattr(_pf_buffers, 'out'):
++            _pf_buffers.out = ctypes.create_string_buffer(262144)
++        buf = _pf_buffers.out
++        length = _pf_reader(index, uid, buf, len(buf))
++        if length == -2:
++            raise PFReadTimeout('PF 只读查询超时（1 秒）' + ' '.join(args))
++        if not 0 <= length < len(buf):
++            raise ValueError(reason)
++        return buf[:length].decode('utf-8')
+     try:
+         p = subprocess.run(['/sbin/pfctl', *args], text=True, capture_output=True, timeout=1)
+     except subprocess.TimeoutExpired as exc:
+         raise PFReadTimeout('PF 只读查询超时（1 秒）' + ' '.join(args)) from exc
+     if p.returncode:
+-        raise ValueError('PF 状态查询失败 ' + ' '.join(args))
++        raise ValueError(reason)
++    return p.stdout
++
++
++def _read_pf(args, expected):
++    output = _pf_output(args)
+     if args[0] == '-s':
+-        if 'Status: Enabled' not in p.stdout:
++        if 'Status: Enabled' not in output:
+             raise ValueError('系统防火墙 PF 已关闭')
+         return
+     parent = args[0] == '-sr'
+-    if parent and ('anchor "com.apple/*"' not in p.stdout or any(
+-            line.startswith(('pass ', 'block ')) for line in p.stdout.splitlines())):
++    if parent and ('anchor "com.apple/*"' not in output or any(
++            line.startswith(('pass ', 'block ')) for line in output.splitlines())):
+         raise ValueError('PF 顶层规则或系统锚点异常')
+-    if not p.stdout.strip():
++    if not output.strip():
+         raise ValueError('专用防火墙锚点已清空')
+-    digest = hashlib.sha256(p.stdout.encode()).hexdigest()
++    digest = hashlib.sha256(output.encode()).hexdigest()
+     if expected is not None and digest != expected:
+         raise ValueError('PF 顶层规则已变化' if parent else '专用防火墙规则已变化')
+     return digest
+--- a/Sources/resident.py
++++ b/Sources/resident.py
+@@ -141,6 +141,8 @@
+             return link
+         except (FileNotFoundError, ConnectionRefusedError):
+             link.close()
++            if os.environ.get('CFC_EXISTING_ONLY') == '1':
++                raise ConnectionError('原网关不可用，控制台未尝试重新启动')
+         except BaseException:
+             link.close()
+             raise
+--- a/Sources/route_snapshot.c
++++ b/Sources/route_snapshot.c
+@@ -12,11 +12,10 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
+-// 1 match, 0 unsafe, -1 unreadable, -2 timeout. Never write routing changes.
+-int cm_tun_route(const char *device, int milliseconds) {
+-    if (!device || milliseconds < 1 || milliseconds > 1100) return -1;
+-    unsigned int index = if_nametoindex(device);
+-    if (!index) return 0;
++// Numeric IPv4 only. Default routes and non-IPv4 addresses retain the
++// existing system query. A kernel rejection never falls back to a success.
++int cm_ipv4_route(const char *ip, char *name, int milliseconds) {
++    if (!ip || !name || milliseconds < 1 || milliseconds > 2000) return -1;
+     struct {
+         struct rt_msghdr header;
+         struct sockaddr_in dst;
+@@ -28,10 +27,10 @@
+     request.header.rtm_seq = (int)(arc4random() & 0x7fffffff);
+     request.dst.sin_len = sizeof(request.dst);
+     request.dst.sin_family = AF_INET;
+-    request.dst.sin_addr.s_addr = htonl(0x01010101u);
++    if (inet_pton(AF_INET, ip, &request.dst.sin_addr) != 1) return -1;
+     const uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + milliseconds * 1000000ULL;
+     int fd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+-    if (fd < 0) return -1;
++    if (fd < 0) return errno == EAFNOSUPPORT || errno == EPROTONOSUPPORT ? -3 : -1;
+     int result = -1;
+     if (send(fd, &request, sizeof(request), MSG_DONTWAIT) != sizeof(request)) goto end;
+     for (;;) {
+@@ -51,7 +50,8 @@
+         if (reply.h.rtm_version != RTM_VERSION || reply.h.rtm_msglen != n ||
+             reply.h.rtm_errno || !(reply.h.rtm_addrs & RTA_DST)) break;
+         if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline) { result = -2; break; }
+-        result = reply.h.rtm_index == index && if_nametoindex(device) == index &&
++        result = reply.h.rtm_index && if_indextoname(reply.h.rtm_index, name) &&
++                 if_nametoindex(name) == reply.h.rtm_index &&
+                  (reply.h.rtm_flags & RTF_UP) && !(reply.h.rtm_flags & (RTF_REJECT | RTF_BLACKHOLE));
+         break;
+     }
+@@ -59,3 +59,14 @@
+     close(fd);
+     return result;
+ }
++
++// Only the expected, live TUN may pass the Python gateway's hard check.
++int cm_tun_route(const char *device, int milliseconds) {
++    if (!device || milliseconds < 1 || milliseconds > 1100) return -1;
++    unsigned int index = if_nametoindex(device);
++    if (!index) return 0;
++    char name[IF_NAMESIZE] = {0};
++    int status = cm_ipv4_route("1.1.1.1", name, milliseconds);
++    if (status != 1) return status;
++    return !strcmp(name, device) && if_nametoindex(device) == index;
++}
+--- a/checks-rs/Cargo.lock
++++ b/checks-rs/Cargo.lock
+@@ -61,6 +61,7 @@
+ name = "cfc-checks"
+ version = "0.5.0"
+ dependencies = [
++ "cc",
+  "libc",
+  "native-tls",
+  "reqwest",
+--- a/checks-rs/Cargo.toml
++++ b/checks-rs/Cargo.toml
+@@ -19,3 +19,6 @@
+ lto = "thin"
+ strip = true
+ codegen-units = 1
++
++[build-dependencies]
++cc = "=1.2.56"
+--- a/checks-rs/src/net.rs
++++ b/checks-rs/src/net.rs
+@@ -166,8 +166,72 @@
+         .filter(|s| !s.is_empty())
+         .map(str::to_owned)
+         .ok_or("无法确认路由接口".into())
++}
++#[cfg(target_os = "macos")]
++mod darwin {
++    use super::*;
++    use std::ffi::{CStr, CString};
++    use std::os::raw::{c_char, c_int};
++    extern "C" {
++        fn cm_ipv4_route(ip: *const c_char, name: *mut c_char, ms: c_int) -> c_int;
++        fn cm_interface(
++            device: *const c_char,
++            addresses: *const *const c_char,
++            count: c_int,
++        ) -> c_int;
++    }
++    pub fn ipv4(ip: std::net::Ipv4Addr) -> Result<Option<String>> {
++        let value = CString::new(ip.to_string()).map_err(|_| "无效的路由地址")?;
++        let mut out = [0 as c_char; libc::IF_NAMESIZE];
++        // The C function writes at most IF_NAMESIZE bytes and confirms the
++        // response's PID, sequence, flags and interface index on a fresh socket.
++        match unsafe { cm_ipv4_route(value.as_ptr(), out.as_mut_ptr(), 1900) } {
++            1 => {
++                let name = unsafe { CStr::from_ptr(out.as_ptr()) };
++                Ok(Some(name.to_str().map_err(|_| "接口名称无效")?.to_owned()))
++            }
++            -3 => Ok(None),
++            -2 => Err("系统路由读取超时".into()),
++            _ => Err("实际路由未生效或无法核验".into()),
++        }
++    }
++
++    pub fn check_device(config: &Value, device: &str) -> Result<()> {
++        let iface = CString::new(device).map_err(|_| "TUN 接口名称无效")?;
++        let values: Vec<_> = ["inet4-address", "inet6-address"]
++            .iter()
++            .flat_map(|key| config["tun"][key].as_array().into_iter().flatten())
++            .filter_map(Value::as_str)
++            .filter_map(|s| s.split('/').next())
++            .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
++            .filter_map(|ip| CString::new(ip.to_string()).ok())
++            .collect();
++        let items: Vec<_> = values.iter().map(|s| s.as_ptr()).collect();
++        if items.is_empty() || items.len() > 65536 {
++            return Err("TUN 设备地址不匹配".into());
++        }
++        // The owned strings and their pointer list outlive this synchronous call.
++        match unsafe { cm_interface(iface.as_ptr(), items.as_ptr(), items.len() as c_int) } {
++            2 => Ok(()),
++            1 => Err("TUN 设备地址不匹配".into()),
++            _ => Err("TUN 网卡未就绪或无法读取".into()),
++        }
++    }
+ }
+ pub async fn route(destination: &str) -> Result<String> {
++    #[cfg(target_os = "macos")]
++    if let Ok(ip) = destination.parse::<std::net::Ipv4Addr>() {
++        let result = timeout(
++            Duration::from_secs(2),
++            tokio::task::spawn_blocking(move || darwin::ipv4(ip)),
++        )
++        .await
++        .map_err(|_| "路由检查超时")?
++        .map_err(|_| "路由检查中断")??;
++        if let Some(name) = result {
++            return Ok(name);
++        }
++    }
+     interface(&command("/sbin/route", &["-n", "get", destination], 2000).await?)
+ }
+ pub fn managed_root() -> Option<PathBuf> {
+@@ -217,6 +281,7 @@
+     }
+     Ok(device.into())
+ }
++#[cfg(any(test, not(target_os = "macos")))]
+ pub fn validate_device(config: &Value, device: &str, output: &str) -> Result<()> {
+     let first = output.lines().next().unwrap_or("");
+     let flags = first
+@@ -256,8 +321,22 @@
+ pub async fn inspect_tun() -> Result<String> {
+     let config = controller("/configs").await?;
+     let device = tun_device(&config)?;
+-    let output = command("/sbin/ifconfig", &[&device], 500).await?;
+-    validate_device(&config, &device, &output)?;
++    #[cfg(target_os = "macos")]
++    {
++        let target = device.clone();
++        timeout(
++            Duration::from_millis(500),
++            tokio::task::spawn_blocking(move || darwin::check_device(&config, &target)),
++        )
++        .await
++        .map_err(|_| "接口检查超时")?
++        .map_err(|_| "接口检查中断")??;
++    }
++    #[cfg(not(target_os = "macos"))]
++    {
++        let output = command("/sbin/ifconfig", &[&device], 500).await?;
++        validate_device(&config, &device, &output)?;
++    }
+     if route("1.1.1.1").await? != device {
+         return Err("TUN 实际路由未生效".into());
+     }
+@@ -347,9 +426,14 @@
+             return Err("代理组当前选择无效".into());
+         }
+         for member in members {
+-            height = height.max(1 + visit(
+-                member.as_str().ok_or("代理成员无效")?, proxies, trail, verified,
+-            )?);
++            height = height.max(
++                1 + visit(
++                    member.as_str().ok_or("代理成员无效")?,
++                    proxies,
++                    trail,
++                    verified,
++                )?,
++            );
+         }
+     } else if !matches!(
+         kind.as_str(),
+@@ -499,7 +583,8 @@
+             proxies[&name] = json!({"type":"Selector","now":child,"all":[child,child]});
+             child = name;
+         }
+-        let mut listeners = json!([{"port":7893,"listen":"127.0.0.1","type":"mixed","proxy":child}]);
++        let mut listeners =
++            json!([{"port":7893,"listen":"127.0.0.1","type":"mixed","proxy":child}]);
+         assert!(validate_entry(&listeners, &proxies).is_ok());
+         proxies["root"] = json!({"type":"Selector","now":"leaf","all":["leaf",child]});
+         listeners[0]["proxy"] = json!("root");
+@@ -541,13 +626,18 @@
+                 assert!(request.len() < 4096);
+             }
+             assert!(request.starts_with(b"CONNECT "));
+-            socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
++            socket
++                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
++                .await
++                .unwrap();
+             tokio::time::sleep(Duration::from_millis(2500)).await;
+             socket.shutdown().await.unwrap();
+         });
+         let client = verification_client(port).unwrap();
+         let start = Instant::now();
+-        assert!(text(&client, "https://example.invalid/", 1024).await.is_err());
++        assert!(text(&client, "https://example.invalid/", 1024)
++            .await
++            .is_err());
+         assert!(start.elapsed() >= Duration::from_millis(2400));
+         server.await.unwrap();
+     }
+@@ -620,3 +710,34 @@
+         peer.await.unwrap();
+     }
+ }
++
++#[cfg(all(test, target_os = "macos"))]
++mod native_tests {
++    use super::*;
++    #[test]
++    fn live_interface_requires_exact_address() {
++        let cfg = json!({"tun":{"inet4-address":["127.0.0.1/8"]}});
++        assert!(darwin::check_device(&cfg, "lo0").is_ok());
++        assert!(darwin::check_device(&cfg, "utun4294967295").is_err());
++        let bad = json!({"tun":{"inet4-address":["192.0.2.1/24"]}});
++        assert!(darwin::check_device(&bad, "lo0").is_err());
++        assert!(darwin::check_device(&json!({}), "lo0").is_err());
++    }
++    #[tokio::test]
++    #[ignore = "requires macOS route socket"]
++    async fn live_route_parity() {
++        for ip in ["127.0.0.1", "1.1.1.1", "208.67.222.222", "198.18.0.1"] {
++            let reference = interface(
++                &command("/sbin/route", &["-n", "get", ip], 2000)
++                    .await
++                    .unwrap(),
++            )
++            .unwrap();
++            assert_eq!(
++                darwin::ipv4(ip.parse().unwrap()).unwrap(),
++                Some(reference.clone())
++            );
++            assert_eq!(route(ip).await.unwrap(), reference);
++        }
++    }
++}
+--- a/tests/test_continuous_audit.py
++++ b/tests/test_continuous_audit.py
+@@ -122,6 +122,33 @@
+         with snapshot(base):
+             audit.verify('test', expected)
+ 
++    def test_native_pf_read_exactly_matches_original_commands_and_failures(self):
++        import ctypes
++        rows = [b'Status: Enabled', b'anchor "com.apple/*" all', b'protected']
++        calls = []
++        def query(index, uid, output, capacity):
++            calls.append((index, uid))
++            data = rows[index]
++            if isinstance(data, int):
++                return data
++            ctypes.memmove(output, data, len(data))
++            return len(data)
++        with patch.object(audit, '_pf_reader', new=query), patch.object(audit.subprocess, 'run') as fallback:
++            anchor = 'com.apple/clashforclaude-501'
++            expected = audit.signature(anchor)
++            self.assertEqual(calls, [(0, 0), (1, 0), (2, 501)])
++            audit.verify(anchor, expected)
++            for index, bad in [(0, b'Status: Disabled'), (1, b'anchor "com.apple/*" all\npass all'),
++                               (2, b'changed'), (2, b''), (2, -1), (2, 262144)]:
++                original, rows[index] = rows[index], bad
++                with self.assertRaises(ValueError):
++                    audit.verify(anchor, expected)
++                rows[index] = original
++            rows[0] = -2
++            with self.assertRaises(audit.PFReadTimeout):
++                audit.verify(anchor, expected)
++            fallback.assert_not_called()
++
+     def test_pf_retries_once_only_for_timed_out_reads(self):
+         import json
+         from unittest.mock import Mock
+--- a/tests/test_resident.py
++++ b/tests/test_resident.py
+@@ -88,6 +88,16 @@
+ 
+ 
+ class ResidentTests(unittest.IsolatedAsyncioTestCase):
++    async def test_console_handoff_never_spawns_or_authorizes_a_service(self):
++        import resident
++        from unittest.mock import patch
++        with tempfile.TemporaryDirectory(dir='/private/tmp') as folder, \
++             patch.dict(os.environ, {'CFC_EXISTING_ONLY': '1'}), \
++             patch.object(resident.subprocess, 'Popen') as spawn:
++            with self.assertRaises(ConnectionError):
++                resident.connect(Path(folder))
++            spawn.assert_not_called()
++
+     async def test_real_detach_and_reconnect(self):
+         with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+             root = Path(tmp)

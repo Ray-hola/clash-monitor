@@ -1,0 +1,84 @@
+--- a/Sources/ConsoleView.swift
++++ b/Sources/ConsoleView.swift
+@@ -451,7 +451,7 @@
+         if item.phase == "available" { return "有新版本" }
+         if item.phase == "prepared" { return "更新已就绪" }
+         if item.phase == "downloading", item.total > 0 { return "下载 \(100 * item.done / item.total)%" }
+-        return item.busy ? "检查中…" : "安全更新"
++        return item.busy ? "检查中…" : "原生更新"
+     }
+     var body: some View {
+         HStack(spacing: 12) {
+@@ -576,7 +576,7 @@
+                         Toggle("自动检查更新", isOn: automatic).toggleStyle(.switch).labelsHidden()
+                     }
+                     HStack(spacing: 14) {
+-                        Text(model.canCheck ? "检查和下载使用专用网关。Claude Desktop 和 Santa 升级需手动确认。" :
++                        Text(model.canCheck ? "Monitor 和 Santa 通过专用网关检查。Claude 使用应用内的自动更新。" :
+                             "等待网关、防火墙和 Santa 保护通过后再查询。")
+                             .foregroundStyle(.secondary).font(.callout)
+                         Spacer()
+@@ -615,7 +615,7 @@
+                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                     model.refreshSetup()
+                 }
+-                Label("检查失败不会切换代理或关闭应用。桌面版成功启动并通过复核后，保留当前版和一份回滚备份。",
++                Label("Monitor 不会下载或重装 Claude。更新后请通过受保护入口启动。已有回滚包须手动确认。",
+                       systemImage: "lock.shield").font(.callout).foregroundStyle(.secondary)
+                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+             }.pageMargins()
+@@ -643,18 +643,12 @@
+                 }
+                 Spacer()
+                 if desktop {
+-                    if available {
+-                        Button { model.send("desktop-prepare") } label: {
+-                            Label("下载并验证", systemImage: "arrow.down.circle")
+-                                .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+-                                .padding(.horizontal, 14).frame(height: 32).background(Ink.teal, in: Capsule())
+-                        }.buttonStyle(.plain).disabled(!model.canCheck).opacity(model.canCheck ? 1 : 0.5)
+-                    } else if state.busy {
+-                        Button("取消") { model.send("desktop-cancel") }
+-                    } else if state.phase == "prepared" {
+-                        Indicator(label: "已准备 " + state.cached, ok: true)
+-                    } else if state.phase == "current" {
+-                        Indicator(label: "已是最新", ok: true)
++                    if state.phase == "prepared" {
++                        Indicator(label: "已准备回滚 " + state.cached, ok: true)
++                    } else {
++                        Button("打开 Claude") { model.requestLaunch("claude") }
++                            .disabled(!model.canCheck || model.updateBusy)
++                            .help("在 Claude 菜单中选择“检查更新…”")
+                     }
+                 } else {
+                     if available || (state.phase == "failed" && !state.latest.isEmpty) {
+@@ -672,6 +666,9 @@
+                     ProgressView(value: Double(state.done), total: Double(state.total))
+                     Text("\(state.done / 1_000_000) / \(state.total / 1_000_000) MB")
+                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
++                }
++                if desktop && state.phase != "native" {
++                    Text("从 Claude 菜单选择“检查更新…”。更新由 Claude 自行处理。").font(.callout)
+                 }
+                 if !state.detail.isEmpty {
+                     Text(state.detail).font(.callout)
+@@ -690,7 +687,9 @@
+                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                 }
+                 HStack(spacing: 9) {
+-                    if let date = times.checked {
++                    if desktop {
++                        Text("应用内检查更新 · Monitor 复核签名")
++                    } else if let date = times.checked {
+                         Text("上次检查 " + stamp(date))
+                     } else {
+                         Text("本次启动尚未完成检查")
+@@ -706,7 +705,7 @@
+                                     Button("验证并准备回滚") { model.send("desktop-rollback") }
+                                     Button("取消", role: .cancel) {}
+                                 } message: {
+-                                    Text("将替换待安装版本。当前窗口保持不变。")
++                                    Text("仅在确认回滚后才会替换桌面版。当前窗口保持不变。")
+                                 }
+                         }
+                     }
