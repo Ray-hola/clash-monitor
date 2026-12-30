@@ -34,6 +34,7 @@ jobs:
             cm-proto/target
             server-rs/target
             checks-rs/target
+            helper-rs/target
             gateway-rs/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
@@ -59,6 +60,9 @@ jobs:
               print("FORBIDDEN:", item)
           sys.exit(1 if bad else 0)
           '
+
+      - name: Prefetch helper-rs crates for offline bundle build
+        run: cargo fetch --locked --manifest-path helper-rs/Cargo.toml
 
       - name: Build signed zero-Python macOS app bundles
         run: CFC_CM_CORE_ONLY=1 bash build.sh

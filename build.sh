@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 SDK="$(/bin/bash scripts/macos-sdk.sh)"
 export SDKROOT="$SDK" MACOSX_DEPLOYMENT_TARGET=13.0
-CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+CARGO="${CARGO:-$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")}"
 
 if [ "${CFC_CM_CORE_ONLY:-}" = 1 ] && [ -n "${CFC_MIHOMO_DIR:-}" ]; then
   echo "ERROR: CFC_CM_CORE_ONLY=1 cannot be combined with CFC_MIHOMO_DIR." >&2
