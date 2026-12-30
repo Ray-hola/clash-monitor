@@ -1,0 +1,6 @@
+target/
+**/target/
+build/
+.git/
+*.app/
+.DS_Store

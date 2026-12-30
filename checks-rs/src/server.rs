@@ -112,6 +112,20 @@ pub(crate) fn probe_url(key: &str) -> net::Result<(String, bool)> {
     };
     Ok((format!("https://{label}.{suffix}"), true))
 }
+fn resolve_probe_target(
+    command: &Value,
+    app_port: u16,
+    parent: Option<&gateway::State>,
+) -> net::Result<(u16, Option<net::ProxyAuth>)> {
+    let cmd_auth = net::ProxyAuth::from_json(&command["proxy_auth"])?;
+    let cmd_internal = net::parse_internal_port(&command["internal_port"], app_port)?;
+    let auth = cmd_auth.or_else(|| parent.and_then(|s| s.proxy_auth.clone()));
+    let internal = cmd_internal.or_else(|| parent.and_then(|s| s.internal_port));
+    if internal.is_some() && auth.is_none() {
+        return Err("内部代理端口需要认证凭据".into());
+    }
+    Ok((internal.unwrap_or(app_port), auth))
+}
 pub async fn run(fixed: u16) {
     let (tx, mut rx) = mpsc::channel(2);
     let shared: gateway::Shared = Arc::new(RwLock::new(None));
@@ -141,8 +155,8 @@ pub async fn run(fixed: u16) {
     let mut port = 0;
     let mut epoch = 0u64;
     let mut cache = cache_load();
-    let mut pooled_client = None;
-    let mut dns_client = None;
+    let mut pooled_client: Option<(u16, Option<net::ProxyAuth>, reqwest::Client)> = None;
+    let mut dns_client: Option<(u16, Option<net::ProxyAuth>, reqwest::Client)> = None;
     let mut status =
         json!({"event":"status","ready":false,"port":0,"reason":"等待受保护网关","backend":"rust"});
     loop {
@@ -169,7 +183,25 @@ pub async fn run(fixed: u16) {
                             for (id,_) in ids.drain(){emit(reply(&id,paused()));}
                             ready=false;status=state.blocked_status();emit(status.clone());
                         }
-                        let changed=shared.read().await.as_ref().is_none_or(|old|old.ready!=state.ready||old.port!=state.port||old.reason!=state.reason);
+                        let (changed, auth_changed) = {
+                            let guard = shared.read().await;
+                            let changed = guard.as_ref().is_none_or(|old| {
+                                old.ready != state.ready
+                                    || old.port != state.port
+                                    || old.internal_port != state.internal_port
+                                    || old.proxy_auth != state.proxy_auth
+                                    || old.reason != state.reason
+                            });
+                            let auth_changed = guard.as_ref().is_some_and(|old| {
+                                old.internal_port != state.internal_port
+                                    || old.proxy_auth != state.proxy_auth
+                            });
+                            (changed, auth_changed)
+                        };
+                        if auth_changed {
+                            pooled_client = None;
+                            dns_client = None;
+                        }
                         *shared.write().await=Some(state);
                         if changed {wake.notify_one();}
                     }
@@ -196,18 +228,22 @@ pub async fn run(fixed: u16) {
                         emit(reply(id,json!({"ok":true})));
                     }
                     "probe" => {
-                        let parent_current=shared.read().await.as_ref().is_some_and(|state|state.current()&&state.ready&&state.port==port);
+                        let parent_state = shared.read().await.clone();
+                        let parent_current = parent_state
+                            .as_ref()
+                            .is_some_and(|state| state.current() && state.ready && state.port == port);
                         if !ready || !parent_current || ids.len() >= 32 || ids.contains_key(id) {emit(reply(id,paused()));continue;}
+                        let Ok((target_port, probe_auth)) = resolve_probe_target(&command, port, parent_state.as_ref()) else {emit(reply(id,paused()));continue};
                         let key = command["key"].as_str().unwrap_or("");
                         let Ok((url,body)) = probe_url(key) else {emit(reply(id,json!({"ok":false,"error":"不允许的检测地址"})));continue};
                         let resolver = DNS_KEYS.contains(&key);
                         let pool_slot = if resolver { &mut dns_client } else { &mut pooled_client };
-                        if pool_slot.as_ref().is_none_or(|(cached,_)|*cached!=port) {
-                            let build = if resolver { net::resolver_client } else { net::client };
-                            let Ok(client)=build(port) else {emit(reply(id,paused()));continue};
-                            *pool_slot=Some((port,client));
+                        if pool_slot.as_ref().is_none_or(|(cached_port, cached_auth, _)| *cached_port != target_port || cached_auth != &probe_auth) {
+                            let build = if resolver { net::resolver_client_with_auth } else { net::client_for_auth };
+                            let Ok(client)=build(target_port, probe_auth.as_ref()) else {emit(reply(id,paused()));continue};
+                            *pool_slot=Some((target_port, probe_auth, client));
                         }
-                        let client=pool_slot.as_ref().unwrap().1.clone();
+                        let client=pool_slot.as_ref().unwrap().2.clone();
                         let id = id.to_owned(); ids.insert(id.clone(), epoch);
                         let semaphore = pool.clone();
                         jobs.spawn(async move {
@@ -298,5 +334,37 @@ mod tests {
         assert!(valid_id("q_123-4"));
         assert!(!valid_id("../file"));
         assert!(!valid_id(&"q".repeat(65)));
+    }
+
+    #[test]
+    fn probe_target_inherits_parent_internal_port_and_auth_and_fails_closed() {
+        let legacy_parent = gateway::State::parse(&json!({
+            "port": 55065, "ready": true, "firewall": true,
+            "manual": false, "tun": true, "vpn": true, "reason": "ok"
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_probe_target(&json!({"op":"probe","key":"claude-ai"}), 55065, Some(&legacy_parent)).unwrap(),
+            (55065, None)
+        );
+
+        let v07_parent = gateway::State::parse(&json!({
+            "port": 55065, "internal_port": 55123,
+            "proxy_auth": {"user": "checks", "pass": "tok-1"},
+            "ready": true, "firewall": true,
+            "manual": false, "tun": true, "vpn": true, "reason": "ok"
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_probe_target(&json!({"op":"probe","key":"claude-ai"}), 55065, Some(&v07_parent)).unwrap(),
+            (55123, Some(net::ProxyAuth::new("checks", "tok-1").unwrap()))
+        );
+
+        assert!(resolve_probe_target(
+            &json!({"op":"probe","internal_port":55124}),
+            55065,
+            Some(&legacy_parent)
+        )
+        .is_err());
     }
 }

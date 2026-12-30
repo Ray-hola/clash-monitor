@@ -31,7 +31,8 @@ pub(crate) fn network_error(error: reqwest::Error) -> Value {
         result["kind"] = json!(kind);
         result
     };
-    result["cause"] = json!(format!("{error:?}").chars().take(600).collect::<String>());
+    let cause = net::redact_error(&format!("{error:?}"));
+    result["cause"] = json!(cause.chars().take(600).collect::<String>());
     result
 }
 
@@ -156,6 +157,32 @@ async fn scheduled(client: &Client, sources: &[(&str, &str)], cooldowns: &Value)
 
 pub async fn query(client: &Client, cooldowns: &Value) -> Value {
     scheduled(client, &SOURCES, cooldowns).await
+}
+
+pub(crate) async fn query_all_custom(client: &Client, sources: &[(&str, &str)]) -> Vec<Value> {
+    let mut tasks = JoinSet::new();
+    for &(source, url) in sources {
+        tasks.spawn(fetch(client.clone(), source.to_string(), url.to_string()));
+    }
+    let mut results = Vec::with_capacity(sources.len());
+    while let Some(result) = tasks.join_next().await {
+        let value = match result {
+            Ok(value) => value,
+            Err(_) => unavailable("出口查询任务异常结束"),
+        };
+        results.push(value);
+    }
+    results.sort_by(|a, b| {
+        a["source"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["source"].as_str().unwrap_or(""))
+    });
+    results
+}
+
+pub async fn query_all_sources(client: &Client) -> Vec<Value> {
+    query_all_custom(client, &SOURCES).await
 }
 
 #[cfg(test)]

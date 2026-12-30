@@ -7,8 +7,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 const TARGET: &str = "https://claude.ai/robots.txt";
 
 fn network_error(error: reqwest::Error) -> Value {
+    let detail = net::redact_error(&format!("{error:?}"));
     json!({"ok":false,"kind":if error.is_timeout() {"timeout"} else {"connection"},
-        "status":0,"detail":format!("{error:?}").chars().take(600).collect::<String>()})
+        "status":0,"detail":detail.chars().take(600).collect::<String>()})
 }
 
 #[cfg(test)]
@@ -43,29 +44,86 @@ async fn probe(client: &Client, url: &str, port: u16, retry: bool) -> Value {
     send(client.get(url).timeout(Duration::from_secs(seconds))).await
 }
 
+struct HealthCommand {
+    retry: bool,
+    target_port: u16,
+    proxy_auth: Option<net::ProxyAuth>,
+}
+
+fn parse_command(command: &[u8], default_port: u16) -> net::Result<HealthCommand> {
+    if command == b"probe\n" {
+        return Ok(HealthCommand {
+            retry: false,
+            target_port: default_port,
+            proxy_auth: None,
+        });
+    }
+    if command == b"retry\n" {
+        return Ok(HealthCommand {
+            retry: true,
+            target_port: default_port,
+            proxy_auth: None,
+        });
+    }
+    if !command.ends_with(b"\n") {
+        return Err("无效健康检查指令".into());
+    }
+    let input: Value = serde_json::from_slice(command).map_err(|_| "无效健康检查指令")?;
+    if !input.is_object() {
+        return Err("无效健康检查指令".into());
+    }
+    let op = match input.get("op").or_else(|| input.get("cmd")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if matches!(s.as_str(), "probe" | "retry") => Some(s.as_str()),
+        Some(_) => return Err("无效健康检查指令".into()),
+    };
+    let retry_flag = match input.get("retry") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err("无效健康检查指令".into()),
+    };
+    let retry = op == Some("retry") || retry_flag;
+    let proxy_auth = net::ProxyAuth::from_json(&input["proxy_auth"])?;
+    let internal_port = net::parse_internal_port(&input["internal_port"], default_port)?;
+    if internal_port.is_some() && proxy_auth.is_none() {
+        return Err("内部代理端口需要认证凭据".into());
+    }
+    Ok(HealthCommand {
+        retry,
+        target_port: internal_port.unwrap_or(default_port),
+        proxy_auth,
+    })
+}
+
 pub async fn run(port: u16) -> net::Result<()> {
     if !matches!(port, net::UPSTREAM | net::MANAGED_UPSTREAM) {
         return Err("健康检测仅允许固定专用代理入口".into());
     }
     // Reuse the native TLS connection pool. No redirects or environment proxies.
-    let mut client = net::health_client(port)?;
+    let mut client_port = port;
+    let mut client_auth: Option<net::ProxyAuth> = None;
+    let mut client = net::health_client_with_auth(port, None)?;
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     loop {
         let mut command = Vec::new();
-        let count = (&mut reader).take(32).read_until(b'\n', &mut command).await
+        let count = (&mut reader).take(8193).read_until(b'\n', &mut command).await
             .map_err(|_| "读取健康检查指令失败")?;
         if count == 0 { return Ok(()); }
-        let retry = match command.as_slice() {
-            b"probe\n" => false,
-            b"retry\n" => true,
-            _ => return Err("无效健康检查指令".into()),
-        };
-        let result = probe(&client, TARGET, port, retry).await;
+        if command.len() > 8192 || !command.ends_with(b"\n") {
+            return Err("无效健康检查指令".into());
+        }
+        let parsed = parse_command(&command, port)?;
+        if parsed.target_port != client_port || parsed.proxy_auth != client_auth {
+            client = net::health_client_with_auth(parsed.target_port, parsed.proxy_auth.as_ref())?;
+            client_port = parsed.target_port;
+            client_auth = parsed.proxy_auth;
+        }
+        let result = probe(&client, TARGET, port, parsed.retry).await;
         // A cold-start and a timeout retry both get the longer deadline. Drop
         // only a failed pool, so the second confirmation can reuse trusted TLS.
         if result["kind"] == "timeout" {
-            client = net::health_client(port)?;
+            client = net::health_client_with_auth(client_port, client_auth.as_ref())?;
         }
         let mut report = result.to_string();
         report.push('\n');
@@ -207,5 +265,75 @@ mod tests {
             assert_eq!(report["ok"], true, "{report}");
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn health_command_parser_preserves_legacy_text_and_validates_json_auth() {
+        let legacy = parse_command(b"probe\n", net::UPSTREAM).unwrap();
+        assert!(!legacy.retry);
+        assert_eq!(legacy.target_port, net::UPSTREAM);
+        assert_eq!(legacy.proxy_auth, None);
+
+        let legacy_retry = parse_command(b"retry\n", net::MANAGED_UPSTREAM).unwrap();
+        assert!(legacy_retry.retry);
+        assert_eq!(legacy_retry.target_port, net::MANAGED_UPSTREAM);
+        assert_eq!(legacy_retry.proxy_auth, None);
+
+        let layer2 = parse_command(
+            br#"{"op":"probe","proxy_auth":{"user":"u1","pass":"p1"}}"#.iter().copied().chain(std::iter::once(b'\n')).collect::<Vec<_>>().as_slice(),
+            net::MANAGED_UPSTREAM,
+        )
+        .unwrap();
+        assert!(!layer2.retry);
+        assert_eq!(layer2.target_port, net::MANAGED_UPSTREAM);
+        assert_eq!(layer2.proxy_auth, Some(net::ProxyAuth::new("u1", "p1").unwrap()));
+
+        let layer1b = parse_command(
+            b"{\"retry\":true,\"internal_port\":55123,\"proxy_auth\":{\"user\":\"checks\",\"pass\":\"tok\"}}\n",
+            net::MANAGED_UPSTREAM,
+        )
+        .unwrap();
+        assert!(layer1b.retry);
+        assert_eq!(layer1b.target_port, 55123);
+        assert_eq!(layer1b.proxy_auth, Some(net::ProxyAuth::new("checks", "tok").unwrap()));
+
+        for bad in [
+            b"probe".as_slice(),
+            b"unknown\n",
+            b"{\"op\":\"evil\"}\n",
+            b"{\"retry\":\"yes\"}\n",
+            b"{\"internal_port\":55123}\n",
+            b"{\"internal_port\":7893,\"proxy_auth\":{\"user\":\"u\",\"pass\":\"p\"}}\n",
+            b"{\"proxy_auth\":{\"user\":\"bad:u\",\"pass\":\"p\"}}\n",
+        ] {
+            assert!(parse_command(bad, net::MANAGED_UPSTREAM).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_health_client_sends_credentials_and_never_leaks_secret_in_detail() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            socket
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            req
+        });
+        let auth = net::ProxyAuth::new("mihomo-user", "ultra-secret-pass-99").unwrap();
+        let client = net::health_client_with_auth(port, Some(&auth)).unwrap();
+        let result = check(&client, TARGET).await;
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["kind"], "connection");
+        let detail = result["detail"].as_str().unwrap_or("");
+        assert!(!detail.contains("ultra-secret-pass-99"), "{detail}");
+        let req = server.await.unwrap();
+        assert!(req.starts_with("CONNECT claude.ai:443 "));
+        assert!(req.to_ascii_lowercase().contains("proxy-authorization: basic "));
     }
 }

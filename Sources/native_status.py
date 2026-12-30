@@ -18,6 +18,18 @@ class DarwinStatus:
         self.lib.cm_outside_claude.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32,
                                                ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
         self.lib.cm_interface.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_int]
+        self.lib.cm_owns_listener.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint16]
+        self.lib.cm_owns_listener.restype = ctypes.c_int
+        self.lib.cm_check_listener.argtypes = [
+            ctypes.c_int, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_char_p, ctypes.c_uint16, ctypes.c_int,
+        ]
+        self.lib.cm_check_listener.restype = ctypes.c_int
+        self.lib.cm_process_birth.argtypes = [
+            ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint64),
+        ]
+        self.lib.cm_process_birth.restype = ctypes.c_int
         self.record = struct.Struct('=6IQ')
         self.capacity = 2048
 
@@ -82,6 +94,50 @@ class DarwinStatus:
             raise ValueError('TUN 设备未就绪')
         if status != 2:
             raise ValueError('TUN 设备地址不匹配')
+
+    def owns_listener(self, pid, uid, gid, port):
+        if any(type(value) is not int for value in (pid, uid, gid, port)):
+            return False
+        if not (0 < pid <= 0x7fffffff and 0 <= uid < 0xffffffff and
+                0 <= gid < 0xffffffff and 1 <= port <= 65535):
+            return False
+        return self.lib.cm_owns_listener(pid, uid, gid, port) == 1
+
+    def process_birth(self, pid, uid, gid, expected_path=None):
+        if any(type(value) is not int for value in (pid, uid, gid)):
+            return None
+        if not (0 < pid <= 0x7fffffff and 0 <= uid < 0xffffffff and 0 <= gid < 0xffffffff):
+            return None
+        encoded_path = None
+        if expected_path is not None:
+            if not isinstance(expected_path, (str, bytes)):
+                return None
+            encoded_path = expected_path.encode('utf-8') if isinstance(expected_path, str) else expected_path
+            if not encoded_path or b'\0' in encoded_path:
+                return None
+        birth = ctypes.c_uint64(0)
+        if self.lib.cm_process_birth(pid, uid, gid, encoded_path, ctypes.byref(birth)) != 1:
+            return None
+        return int(birth.value)
+
+    def check_listener(self, pid, birth, uid, gid, expected_path, port, strict_no_extra=False):
+        if any(type(value) is not int for value in (pid, birth, uid, gid, port)):
+            return -1
+        if type(strict_no_extra) is not bool:
+            return -1
+        if not (0 < pid <= 0x7fffffff and 0 <= birth <= 0xffffffffffffffff and
+                0 <= uid < 0xffffffff and 0 <= gid < 0xffffffff and 1 <= port <= 65535):
+            return -1
+        encoded_path = None
+        if expected_path is not None:
+            if not isinstance(expected_path, (str, bytes)):
+                return -1
+            encoded_path = expected_path.encode('utf-8') if isinstance(expected_path, str) else expected_path
+            if not encoded_path or b'\0' in encoded_path:
+                return -1
+        return int(self.lib.cm_check_listener(
+            pid, birth, uid, gid, encoded_path, port, 1 if strict_no_extra else 0
+        ))
 
 
 resources = pathlib.Path(__file__).resolve().parent

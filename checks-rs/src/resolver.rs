@@ -88,13 +88,87 @@ async fn request(client: &reqwest::Client, url: &str) -> net::Result<String> {
     String::from_utf8(bytes).map_err(|_| "invalid_json".into())
 }
 
+#[cfg(test)]
+pub fn parse_stdin_options(
+    bytes: &[u8],
+    app_port: u16,
+) -> net::Result<(Option<u16>, Option<net::ProxyAuth>)> {
+    let (internal_port, proxy_auth, _) = parse_stdin_options_full(bytes, app_port)?;
+    Ok((internal_port, proxy_auth))
+}
+
+pub fn parse_stdin_options_full(
+    bytes: &[u8],
+    app_port: u16,
+) -> net::Result<(Option<u16>, Option<net::ProxyAuth>, bool)> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok((None, None, false));
+    }
+    let input: Value = serde_json::from_slice(bytes).map_err(|_| "采样指令无效")?;
+    if !input.is_object() {
+        return Err("采样指令无效".into());
+    }
+    let proxy_auth = net::ProxyAuth::from_json(&input["proxy_auth"])?;
+    let internal_port = net::parse_internal_port(&input["internal_port"], app_port)?;
+    let managed = match input.get("managed") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err("采样指令无效".into()),
+    };
+    if internal_port.is_some() && proxy_auth.is_none() {
+        return Err("内部代理端口需要认证凭据".into());
+    }
+    if managed && (internal_port.is_none() || proxy_auth.is_none()) {
+        return Err("内置模式采样需要内部代理端口与认证凭据".into());
+    }
+    Ok((internal_port, proxy_auth, managed))
+}
+
+#[allow(dead_code)]
 pub async fn sample(port: u16) -> net::Result<Value> {
+    sample_with_options(port, None, None).await
+}
+
+#[allow(dead_code)]
+pub async fn sample_with_options(
+    port: u16,
+    internal_port: Option<u16>,
+    proxy_auth: Option<&net::ProxyAuth>,
+) -> net::Result<Value> {
+    sample_with_options_full(port, internal_port, proxy_auth, false).await
+}
+
+pub async fn sample_with_options_full(
+    port: u16,
+    internal_port: Option<u16>,
+    proxy_auth: Option<&net::ProxyAuth>,
+    managed: bool,
+) -> net::Result<Value> {
     if !net::gateway_port_allowed(port) || net::saved_port()? != port {
         return Err("网关端口未核实".into());
     }
+    if let Some(ip) = internal_port {
+        if !net::gateway_port_allowed(ip) || ip == port || proxy_auth.is_none() {
+            return Err("内部网关端口或认证凭据无效".into());
+        }
+    }
+    if managed && (internal_port.is_none() || proxy_auth.is_none()) {
+        return Err("内置模式采样需要内部代理端口与认证凭据".into());
+    }
     // The owning guard also checks its live generation, leases and manual block.
-    net::inspect_protection().await?;
-    let client = net::resolver_client(port)?;
+    // In 0.7.0 authenticated mode (`internal_port` + `proxy_auth`), built-in mode
+    // enforces `Gate.permitted()` and root `cm-helper` audit over Listener 1B, and
+    // external TUN mode inspects Clash Verge TUN directly — immune to any leftover
+    // 0.6.2 `/var/run/clash-chromium-<uid>` directory on disk during upgrade.
+    if internal_port.is_some() && proxy_auth.is_some() {
+        if !managed {
+            net::inspect_tun().await?;
+        }
+    } else {
+        net::inspect_protection().await?;
+    }
+    let target_port = internal_port.unwrap_or(port);
+    let client = net::resolver_client_with_auth(target_port, proxy_auth)?;
     let mut jobs = tokio::task::JoinSet::new();
     let mut diagnostics = json!({});
     for key in server::DNS_KEYS {
@@ -173,6 +247,40 @@ mod tests {
     async fn cannot_select_upstream_or_invalid_port() {
         for port in [0, net::UPSTREAM, net::MANAGED_UPSTREAM] {
             assert!(sample(port).await.is_err());
+        }
+    }
+
+    #[test]
+    fn stdin_options_allow_empty_legacy_and_validate_internal_port_auth() {
+        assert_eq!(parse_stdin_options(b"", 55065).unwrap(), (None, None));
+        assert_eq!(parse_stdin_options(b"  \n", 55065).unwrap(), (None, None));
+        let auth = net::ProxyAuth::new("resolver", "tok-123").unwrap();
+        assert_eq!(
+            parse_stdin_options(
+                br#"{"internal_port":55123,"proxy_auth":{"user":"resolver","pass":"tok-123"}}"#,
+                55065
+            )
+            .unwrap(),
+            (Some(55123), Some(auth.clone()))
+        );
+        assert_eq!(
+            parse_stdin_options_full(
+                br#"{"internal_port":55123,"proxy_auth":{"user":"resolver","pass":"tok-123"},"managed":true}"#,
+                55065
+            )
+            .unwrap(),
+            (Some(55123), Some(auth), true)
+        );
+        for bad in [
+            b"not json".as_slice(),
+            b"[]",
+            br#"{"internal_port":55123}"#,
+            br#"{"internal_port":55065,"proxy_auth":{"user":"resolver","pass":"tok"}}"#,
+            br#"{"internal_port":17893,"proxy_auth":{"user":"resolver","pass":"tok"}}"#,
+            br#"{"managed":true}"#,
+            br#"{"managed":"yes","internal_port":55123,"proxy_auth":{"user":"resolver","pass":"tok"}}"#,
+        ] {
+            assert!(parse_stdin_options(bad, 55065).is_err());
         }
     }
 }

@@ -169,7 +169,7 @@ async fn check_inner(port: u16, expected: Option<&str>, env: &Value, client: &re
     if expected.is_some_and(|s| s != device) {
         return failure("TUN 设备发生变化，拒绝沿用旧检测");
     }
-    if let Err(reason) = net::inspect_entry().await {
+    if let Err(reason) = net::inspect_external_entry().await {
         return failure(&reason);
     }
     let (mut checks, exit) = combined_checks(local_checks(&device), client, cooldowns).await;
@@ -191,7 +191,7 @@ async fn check_inner(port: u16, expected: Option<&str>, env: &Value, client: &re
     ));
     // Recheck routing after network requests; success from an old TUN is unusable.
     if net::inspect_tun().await.as_deref() != Ok(device.as_str())
-        || net::inspect_entry().await.is_err()
+        || net::inspect_external_entry().await.is_err()
     {
         if let Some(tun) = checks.iter_mut().find(|s| s["key"] == "tun") {
             tun["ok"] = json!(false);
@@ -319,34 +319,64 @@ fn public_dns_answer(body: &str) -> bool {
         })
 }
 
-async fn scoped_check(port: u16, env: &Value, client: &reqwest::Client, cooldowns: &Value) -> Value {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopedMode {
+    LegacyManaged,
+    AuthenticatedManaged,
+    CmCore,
+}
+
+async fn scoped_check(
+    port: u16,
+    env: &Value,
+    client: &reqwest::Client,
+    cooldowns: &Value,
+    scoped_mode: ScopedMode,
+) -> Value {
     let start = Instant::now();
     if !net::gateway_port_allowed(port) || !proxy_ok(env, port) {
         return failure("应用代理配置或网关端口校验失败");
     }
-    if net::inspect_protection().await.as_deref() != Ok(net::APP_SCOPE) {
-        return failure("无法确认应用防火墙与 GLOBAL 代理");
-    }
-    if let Err(reason) = net::inspect_entry().await {
-        return failure(&reason);
+    // 0.7.0 built-in managed mode authenticates `127.0.0.1:17893` with per-session
+    // 256-bit Layer-2 credentials issued by root `cm-helper` (`work/core.sock` is
+    // root-only), and 0.7.0 pure-Rust `cm-core` mode verifies directly through
+    // `http://127.0.0.1:<app_port>` without Clash Verge or Mihomo `:17893`.
+    // Legacy 0.6.2 (no `proxy_auth` and active `/var/run/clash-chromium-<uid>`)
+    // continues to enforce local `control.sock` + `listeners.json` verification.
+    let legacy_inspect = scoped_mode == ScopedMode::LegacyManaged;
+    if legacy_inspect {
+        if net::inspect_protection().await.as_deref() != Ok(net::APP_SCOPE) {
+            return failure("无法确认应用防火墙与 GLOBAL 代理");
+        }
+        if let Err(reason) = net::inspect_entry().await {
+            return failure(&reason);
+        }
     }
     let (network_checks, exit) = combined_checks(scoped_network(client), client, cooldowns).await;
     if exit["state"] == "unsafe" {
         return report(vec![item("exit", "境外公网出口", false, exit_detail(&exit))], exit, net::APP_SCOPE, start);
     }
-    let scope = net::inspect_protection().await.as_deref() == Ok(net::APP_SCOPE)
-        && net::inspect_entry().await.is_ok();
+    let scope = if legacy_inspect {
+        net::inspect_protection().await.as_deref() == Ok(net::APP_SCOPE)
+            && net::inspect_entry().await.is_ok()
+    } else {
+        true
+    };
+    let scope_detail = if !scope {
+        "检测期间入口或防火墙状态发生变化"
+    } else {
+        match scoped_mode {
+            ScopedMode::LegacyManaged => "专用入口与应用范围已确认",
+            ScopedMode::AuthenticatedManaged => "应用防火墙与内置受控代理已认证",
+            ScopedMode::CmCore => "应用防火墙与自研 cm-core 代理已就绪",
+        }
+    };
     let checks = vec![
         item(
             "scope",
             "应用防火墙与 GLOBAL",
             scope,
-            if scope {
-                "专用入口与应用范围已确认"
-            } else {
-                "检测期间入口或防火墙状态发生变化"
-            }
-            .into(),
+            scope_detail.into(),
         ),
         network_checks[0].clone(),
         network_checks[1].clone(),
@@ -399,10 +429,20 @@ fn exit_detail(exit: &Value) -> String {
     }
 }
 
-async fn check_with_client(port: u16, expected: Option<&str>, env: &Value, client: &reqwest::Client, cooldowns: &Value) -> Value {
+async fn check_with_client(
+    port: u16,
+    expected: Option<&str>,
+    env: &Value,
+    client: &reqwest::Client,
+    cooldowns: &Value,
+    scoped_mode: ScopedMode,
+) -> Value {
     let task = async {
-        if expected == Some(net::APP_SCOPE) { scoped_check(port, env, client, cooldowns).await }
-        else { check_inner(port, expected, env, client, cooldowns).await }
+        if expected == Some(net::APP_SCOPE) {
+            scoped_check(port, env, client, cooldowns, scoped_mode).await
+        } else {
+            check_inner(port, expected, env, client, cooldowns).await
+        }
     };
     match timeout(Duration::from_secs(12), task).await {
         Ok(report) => report,
@@ -410,10 +450,93 @@ async fn check_with_client(port: u16, expected: Option<&str>, env: &Value, clien
     }
 }
 
+pub fn parse_request_auth(
+    input: &Value,
+    app_port: u16,
+) -> Result<(Option<u16>, Option<net::ProxyAuth>)> {
+    let cm_core = match input.get("cm_core") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err("无效 cm_core 参数".into()),
+    };
+    let proxy_auth = net::ProxyAuth::from_json(&input["proxy_auth"])?;
+    let internal_port = net::parse_internal_port(&input["internal_port"], app_port)?;
+    if cm_core {
+        if !net::gateway_port_allowed(app_port) {
+            return Err("无效应用网关端口".into());
+        }
+        if internal_port.is_some() || proxy_auth.is_some() {
+            return Err("cm_core 模式不允许附带内部端口或代理认证凭据".into());
+        }
+        return Ok((Some(app_port), None));
+    }
+    if internal_port.is_some() && proxy_auth.is_none() {
+        return Err("内部代理端口需要认证凭据".into());
+    }
+    Ok((internal_port, proxy_auth))
+}
+
+fn vpn_client(port: u16, managed: bool, auth: Option<&net::ProxyAuth>) -> Result<reqwest::Client> {
+    if managed {
+        net::client_with_auth(port, 6, 10, auth)
+    } else {
+        net::client_with_auth(port, 4, 8, auth)
+    }
+}
+
+fn resolve_target_and_mode(
+    port: u16,
+    expected: Option<&str>,
+    internal_port: Option<u16>,
+    auth: Option<&net::ProxyAuth>,
+) -> Result<(u16, ScopedMode)> {
+    let managed = expected == Some(net::APP_SCOPE);
+    let explicit_cm_core = managed && internal_port == Some(port) && auth.is_none();
+    if let Some(ip) = internal_port {
+        if !net::gateway_port_allowed(ip) || (!explicit_cm_core && (ip == port || auth.is_none())) {
+            return Err("无效内部网关端口或缺少代理认证凭据".into());
+        }
+    }
+    if managed {
+        if auth.is_some() {
+            Ok((
+                internal_port.unwrap_or(net::MANAGED_UPSTREAM),
+                ScopedMode::AuthenticatedManaged,
+            ))
+        } else if explicit_cm_core || net::managed_root().is_none() {
+            if !net::gateway_port_allowed(port) {
+                return Err("应用代理配置或网关端口校验失败".into());
+            }
+            Ok((port, ScopedMode::CmCore))
+        } else {
+            Ok((net::MANAGED_UPSTREAM, ScopedMode::LegacyManaged))
+        }
+    } else {
+        Ok((
+            internal_port.unwrap_or(net::UPSTREAM),
+            ScopedMode::LegacyManaged,
+        ))
+    }
+}
+
 pub async fn check(port: u16, expected: Option<&str>, env: &Value) -> Value {
-    let upstream = if expected == Some(net::APP_SCOPE) { net::MANAGED_UPSTREAM } else { net::UPSTREAM };
-    match net::verification_client(upstream) {
-        Ok(client) => check_with_client(port, expected, env, &client, &Value::Null).await,
+    check_with_options(port, expected, env, None, None).await
+}
+
+pub async fn check_with_options(
+    port: u16,
+    expected: Option<&str>,
+    env: &Value,
+    internal_port: Option<u16>,
+    auth: Option<&net::ProxyAuth>,
+) -> Value {
+    let managed = expected == Some(net::APP_SCOPE);
+    let (target, scoped_mode) = match resolve_target_and_mode(port, expected, internal_port, auth) {
+        Ok(pair) => pair,
+        Err(reason) => return failure(&reason),
+    };
+    match vpn_client(target, managed, auth) {
+        Ok(client) => check_with_client(port, expected, env, &client, &Value::Null, scoped_mode).await,
         Err(reason) => failure(&reason),
     }
 }
@@ -421,8 +544,11 @@ pub async fn check(port: u16, expected: Option<&str>, env: &Value) -> Value {
 pub async fn run(port: u16, expected: Option<&str>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     if !net::gateway_port_allowed(port) || expected.is_none() { return Err("无效检测入口".into()); }
-    let upstream = if expected == Some(net::APP_SCOPE) { net::MANAGED_UPSTREAM } else { net::UPSTREAM };
-    let mut client = net::verification_client(upstream)?;
+    let managed = expected == Some(net::APP_SCOPE);
+    let (default_upstream, _) = resolve_target_and_mode(port, expected, None, None)?;
+    let mut client_port = default_upstream;
+    let mut client_auth: Option<net::ProxyAuth> = None;
+    let mut client = vpn_client(default_upstream, managed, None)?;
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     loop {
@@ -431,11 +557,24 @@ pub async fn run(port: u16, expected: Option<&str>) -> Result<()> {
         if count == 0 { return Ok(()); }
         if bytes.len() > 8192 || !bytes.ends_with(b"\n") { return Err("检测指令过长或不完整".into()); }
         let input: Value = serde_json::from_slice(&bytes).map_err(|_| "检测指令无效")?;
-        if input["retry_exit"] == true {
-            // Retry with fresh sockets. Keep DNS and route check timeouts unchanged.
-            client = net::verification_client(upstream)?;
+        let (internal_port, proxy_auth) = parse_request_auth(&input, port)?;
+        let (target_port, scoped_mode) =
+            resolve_target_and_mode(port, expected, internal_port, proxy_auth.as_ref())?;
+        if input["retry_exit"] == true || target_port != client_port || proxy_auth != client_auth {
+            // Retry with fresh sockets, or rebuild when target port / credentials change.
+            client = vpn_client(target_port, managed, proxy_auth.as_ref())?;
+            client_port = target_port;
+            client_auth = proxy_auth;
         }
-        let report = check_with_client(port, expected, &input["proxy_env"], &client, &input["exit_cooldowns"]).await;
+        let report = check_with_client(
+            port,
+            expected,
+            &input["proxy_env"],
+            &client,
+            &input["exit_cooldowns"],
+            scoped_mode,
+        )
+        .await;
         output.write_all(format!("{report}\n").as_bytes()).await.map_err(|_| "检测输出已关闭")?;
         output.flush().await.map_err(|_| "检测输出已关闭")?;
     }
@@ -530,5 +669,136 @@ mod tests {
         assert!(routes_ok("en0", "utun4", "utun4", "utun4"));
         assert!(!routes_ok("en0", "utun4", "en0", "utun4"));
         assert!(!routes_ok("", "utun4", "utun4", "utun4"));
+    }
+
+    #[test]
+    fn request_auth_parser_supports_legacy_and_authenticated_sessions() {
+        assert_eq!(
+            parse_request_auth(&json!({"proxy_env": {}}), 55065).unwrap(),
+            (None, None)
+        );
+        let auth = net::ProxyAuth::new("layer2-user", "layer2-pass").unwrap();
+        assert_eq!(
+            parse_request_auth(
+                &json!({"proxy_auth": {"user": "layer2-user", "pass": "layer2-pass"}}),
+                55065
+            )
+            .unwrap(),
+            (None, Some(auth.clone()))
+        );
+        assert_eq!(
+            parse_request_auth(
+                &json!({"internal_port": 55123, "proxy_auth": {"user": "layer2-user", "pass": "layer2-pass"}}),
+                55065
+            )
+            .unwrap(),
+            (Some(55123), Some(auth))
+        );
+        for bad in [
+            json!({"internal_port": 55123}),
+            json!({"internal_port": 55065, "proxy_auth": {"user": "u", "pass": "p"}}),
+            json!({"internal_port": 7893, "proxy_auth": {"user": "u", "pass": "p"}}),
+            json!({"internal_port": 17893, "proxy_auth": {"user": "u", "pass": "p"}}),
+            json!({"proxy_auth": "raw"}),
+        ] {
+            assert!(parse_request_auth(&bad, 55065).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_managed_scoped_check_still_enforces_proxy_env_and_port() {
+        let client = net::client_with_auth(17893, 1, 1, None).unwrap();
+        let bad_env = scoped_check(
+            55065,
+            &json!({}),
+            &client,
+            &Value::Null,
+            ScopedMode::AuthenticatedManaged,
+        )
+        .await;
+        assert_eq!(bad_env["ok"], false);
+        let bad_port = scoped_check(
+            net::MANAGED_UPSTREAM,
+            &env(net::MANAGED_UPSTREAM),
+            &client,
+            &Value::Null,
+            ScopedMode::AuthenticatedManaged,
+        )
+        .await;
+        assert_eq!(bad_port["ok"], false);
+    }
+
+    #[test]
+    fn request_auth_parser_supports_cm_core_and_rejects_invalid_combinations() {
+        assert_eq!(
+            parse_request_auth(&json!({"proxy_env": {}, "cm_core": true}), 55065).unwrap(),
+            (Some(55065), None)
+        );
+        assert_eq!(
+            resolve_target_and_mode(55065, Some(net::APP_SCOPE), Some(55065), None).unwrap(),
+            (55065, ScopedMode::CmCore)
+        );
+        // cm_core sentinel MUST fail closed on non-app-only devices (external TUN).
+        assert!(resolve_target_and_mode(55065, None, Some(55065), None).is_err());
+        assert!(resolve_target_and_mode(55065, Some("utun4"), Some(55065), None).is_err());
+
+        for bad in [
+            json!({"cm_core": "true"}),
+            json!({"cm_core": 1}),
+            json!({"cm_core": true, "proxy_auth": {"user": "u", "pass": "p"}}),
+            json!({"cm_core": true, "internal_port": 55123}),
+        ] {
+            assert!(parse_request_auth(&bad, 55065).is_err(), "{bad}");
+        }
+        assert!(parse_request_auth(&json!({"cm_core": true}), net::UPSTREAM).is_err());
+        assert!(parse_request_auth(&json!({"cm_core": true}), net::MANAGED_UPSTREAM).is_err());
+    }
+
+    #[tokio::test]
+    async fn cm_core_app_only_routes_directly_to_app_port_without_clash_verge_or_mihomo() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let report = check_with_options(port, Some(net::APP_SCOPE), &env(port), Some(port), None).await;
+        server.abort();
+
+        // Must have routed CONNECT probes directly to 127.0.0.1:<port> without failing
+        // on missing verge-mihomo.sock / clash-verge.yaml / :7893 / :17893!
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "cm-core app-only must connect directly to 127.0.0.1:{port}; report={report}"
+        );
+        assert_eq!(report["device"], net::APP_SCOPE);
+        assert_eq!(report["backend"], "rust");
+        let checks = report["checks"].as_array().expect("5 checks");
+        assert_eq!(checks.len(), 5);
+        assert_eq!(checks[0]["key"], "scope");
+        assert_eq!(checks[0]["ok"], true);
+        assert_eq!(checks[4]["key"], "proxy");
+        assert_eq!(checks[4]["ok"], true);
     }
 }

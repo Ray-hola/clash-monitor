@@ -2,8 +2,9 @@ use reqwest::{redirect::Policy, Client, Proxy};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    env,
+    env, fmt,
     path::PathBuf,
+    sync::atomic::{compiler_fence, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
@@ -12,6 +13,149 @@ pub type Result<T> = std::result::Result<T, String>;
 pub const UPSTREAM: u16 = 7893;
 pub const MANAGED_UPSTREAM: u16 = 17893;
 pub const APP_SCOPE: &str = "app-only";
+const MAX_AUTH_USER_LEN: usize = 256;
+const MAX_AUTH_PASS_LEN: usize = 512;
+
+fn zeroize_string(secret: &mut String) {
+    // SAFETY: Writing zero bytes over initialized UTF-8 bytes in `secret`
+    // leaves valid UTF-8 (NUL bytes) before truncating length to 0.
+    unsafe {
+        let bytes = secret.as_bytes_mut();
+        for byte in bytes.iter_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    secret.clear();
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Clone)]
+pub struct ProxyAuth {
+    pub user: String,
+    pub pass: String,
+}
+
+impl ProxyAuth {
+    pub fn new(user: impl Into<String>, pass: impl Into<String>) -> Result<Self> {
+        let auth = Self {
+            user: user.into(),
+            pass: pass.into(),
+        };
+        auth.validate()?;
+        Ok(auth)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.user.is_empty()
+            || self.user.len() > MAX_AUTH_USER_LEN
+            || self.user.contains(':')
+            || self.user.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err("无效代理认证用户名".into());
+        }
+        if self.pass.is_empty()
+            || self.pass.len() > MAX_AUTH_PASS_LEN
+            || self.pass.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err("无效代理认证密码".into());
+        }
+        Ok(())
+    }
+
+    pub fn from_json(value: &Value) -> Result<Option<Self>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let Some(object) = value.as_object() else {
+            return Err("无效代理认证凭据".into());
+        };
+        if object.len() != 2 {
+            return Err("无效代理认证凭据".into());
+        }
+        let user = object
+            .get("user")
+            .and_then(Value::as_str)
+            .ok_or("无效代理认证凭据")?;
+        let pass = object
+            .get("pass")
+            .and_then(Value::as_str)
+            .ok_or("无效代理认证凭据")?;
+        Ok(Some(Self::new(user, pass)?))
+    }
+}
+
+impl PartialEq for ProxyAuth {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(self.user.as_bytes(), other.user.as_bytes())
+            & ct_eq(self.pass.as_bytes(), other.pass.as_bytes())
+    }
+}
+
+impl Eq for ProxyAuth {}
+
+impl fmt::Debug for ProxyAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyAuth")
+            .field("user", &"[REDACTED]")
+            .field("pass", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ProxyAuth {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.user);
+        zeroize_string(&mut self.pass);
+    }
+}
+
+pub fn parse_internal_port(value: &Value, app_port: u16) -> Result<Option<u16>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(port) = value.as_u64().filter(|p| *p > 0 && *p <= 65535) else {
+        return Err("无效内部网关端口".into());
+    };
+    let port = port as u16;
+    if !gateway_port_allowed(port) || (app_port > 0 && port == app_port) {
+        return Err("无效内部网关端口".into());
+    }
+    Ok(Some(port))
+}
+
+pub fn redact_error(detail: &str) -> String {
+    let mut out = String::with_capacity(detail.len());
+    let mut rest = detail;
+    while let Some(pos) = rest.find("://") {
+        let split = pos + 3;
+        out.push_str(&rest[..split]);
+        rest = &rest[split..];
+        let authority_end = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '"' | '\'' | ')' | ',' | '\r' | '\n'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
 
 pub fn gateway_port_allowed(port: u16) -> bool {
     port != 0 && port != UPSTREAM && port != MANAGED_UPSTREAM
@@ -27,39 +171,70 @@ pub fn home() -> Result<PathBuf> {
 pub fn support() -> Result<PathBuf> {
     Ok(home()?.join("Library/Application Support/ClashForClaude"))
 }
+#[allow(dead_code)]
 pub fn client(port: u16) -> Result<Client> {
+    client_for_auth(port, None)
+}
+pub fn client_for_auth(port: u16, auth: Option<&ProxyAuth>) -> Result<Client> {
     let (connect, total) = if port == MANAGED_UPSTREAM {
         (6, 10)
     } else {
         (2, 5)
     };
-    client_with_timeouts(port, connect, total)
+    client_with_auth(port, connect, total, auth)
 }
+#[allow(dead_code)]
 pub fn verification_client(port: u16) -> Result<Client> {
+    verification_client_with_auth(port, None)
+}
+#[allow(dead_code)]
+pub fn verification_client_with_auth(port: u16, auth: Option<&ProxyAuth>) -> Result<Client> {
     if port == MANAGED_UPSTREAM {
-        return client(port);
+        return client_for_auth(port, auth);
     }
-    client_with_timeouts(port, 4, 8)
+    client_with_auth(port, 4, 8, auth)
 }
 // Fresh resolver names cannot benefit from a previous DNS or TLS connection.
 // Do not change the time budget for VPN admission, health or latency tests.
+#[allow(dead_code)]
 pub fn resolver_client(port: u16) -> Result<Client> {
+    resolver_client_with_auth(port, None)
+}
+pub fn resolver_client_with_auth(port: u16, auth: Option<&ProxyAuth>) -> Result<Client> {
     if !gateway_port_allowed(port) {
         return Err("DNS 采样仅允许通过应用网关".into());
     }
-    client_with_timeouts(port, 6, 8)
+    client_with_auth(port, 6, 8, auth)
 }
 // Per-request caps in health.rs retain the shorter ordinary probe timeout.
+#[allow(dead_code)]
 pub fn health_client(port: u16) -> Result<Client> {
-    client_with_timeouts(port, 6, if port == MANAGED_UPSTREAM { 8 } else { 7 })
+    health_client_with_auth(port, None)
 }
-fn client_with_timeouts(port: u16, connect: u64, total: u64) -> Result<Client> {
+pub fn health_client_with_auth(port: u16, auth: Option<&ProxyAuth>) -> Result<Client> {
+    client_with_auth(
+        port,
+        6,
+        if port == MANAGED_UPSTREAM { 8 } else { 7 },
+        auth,
+    )
+}
+pub fn client_with_auth(
+    port: u16,
+    connect: u64,
+    total: u64,
+    auth: Option<&ProxyAuth>,
+) -> Result<Client> {
     if port == 0 {
         return Err("无效网关端口".into());
     }
-    let proxy = Proxy::all(format!("http://127.0.0.1:{port}"))
+    let mut proxy = Proxy::all(format!("http://127.0.0.1:{port}"))
         .map_err(|_| "代理配置失败")?
         .no_proxy(None);
+    if let Some(auth) = auth {
+        auth.validate()?;
+        proxy = proxy.basic_auth(&auth.user, &auth.pass);
+    }
     Client::builder()
         .no_proxy()
         .proxy(proxy)
@@ -176,14 +351,20 @@ pub fn managed_root() -> Option<PathBuf> {
     (env::var_os("CFC_REQUIRE_MANAGED").is_some_and(|value| value == "1") || path.is_dir())
         .then_some(path)
 }
-async fn controller(path: &str) -> Result<Value> {
+async fn controller_for_managed(path: &str, use_managed: bool) -> Result<Value> {
     let uid = unsafe { libc::getuid() };
     let primary = PathBuf::from(format!(
         "/var/run/clash-verge-service/users/{uid}/verge-mihomo.sock"
     ));
     let fallback = env::temp_dir().join("verge-mihomo.sock");
-    let socket = if let Some(root) = managed_root() {
-        root.join("control.sock")
+    let socket = if use_managed {
+        if let Some(root) = managed_root() {
+            root.join("control.sock")
+        } else if primary.exists() {
+            primary
+        } else {
+            fallback
+        }
     } else if primary.exists() {
         primary
     } else {
@@ -203,6 +384,9 @@ async fn controller(path: &str) -> Result<Value> {
         return Err("Clash 控制器响应异常".into());
     }
     serde_json::from_str(&text).map_err(|_| "Clash 控制器数据无效".into())
+}
+async fn controller(path: &str) -> Result<Value> {
+    controller_for_managed(path, true).await
 }
 pub fn tun_device(config: &Value) -> Result<String> {
     let tun = &config["tun"];
@@ -254,7 +438,9 @@ pub fn validate_device(config: &Value, device: &str, output: &str) -> Result<()>
     Ok(())
 }
 pub async fn inspect_tun() -> Result<String> {
-    let config = controller("/configs").await?;
+    // External TUN always queries Clash Verge's controller, immune to any
+    // leftover 0.6.2 `/var/run/clash-chromium-<uid>` directory on disk.
+    let config = controller_for_managed("/configs", false).await?;
     let device = tun_device(&config)?;
     let output = command("/sbin/ifconfig", &[&device], 500).await?;
     validate_device(&config, &device, &output)?;
@@ -377,6 +563,15 @@ fn visit(
     trail.remove(name);
     verified.insert(name.into(), height);
     Ok(height)
+}
+pub async fn inspect_external_entry() -> Result<()> {
+    let file = home()?.join(
+        "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+    );
+    let snapshot = crate::listeners::load(&file, false)?;
+    let runtime = controller_for_managed("/proxies", false).await?;
+    validate_entry(&snapshot.entries, &runtime["proxies"])?;
+    snapshot.verify(&file)
 }
 pub async fn inspect_entry() -> Result<()> {
     let managed = managed_root();
@@ -618,5 +813,120 @@ mod tests {
             false
         );
         peer.await.unwrap();
+    }
+
+    #[test]
+    fn proxy_auth_redacts_debug_validates_strictly_and_zeroizes() {
+        let auth = ProxyAuth::new("checks", "s3cr3t-token-value").unwrap();
+        let debug = format!("{auth:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("checks"));
+        assert!(!debug.contains("s3cr3t-token-value"));
+
+        assert_eq!(ProxyAuth::from_json(&Value::Null).unwrap(), None);
+        assert_eq!(
+            ProxyAuth::from_json(&json!({"user":"checks","pass":"s3cr3t-token-value"})).unwrap(),
+            Some(auth)
+        );
+        for bad in [
+            json!("user:pass"),
+            json!({}),
+            json!({"user":"checks"}),
+            json!({"user":"checks","pass":"tok","extra":1}),
+            json!({"user":"","pass":"tok"}),
+            json!({"user":"checks","pass":""}),
+            json!({"user":"bad:user","pass":"tok"}),
+            json!({"user":"bad\r\nuser","pass":"tok"}),
+            json!({"user":"checks","pass":"bad\ntok"}),
+            json!({"user":"a".repeat(257),"pass":"tok"}),
+            json!({"user":"checks","pass":"p".repeat(513)}),
+        ] {
+            assert!(ProxyAuth::from_json(&bad).is_err(), "{bad}");
+        }
+
+        assert_eq!(parse_internal_port(&Value::Null, 55065).unwrap(), None);
+        assert_eq!(parse_internal_port(&json!(55123), 55065).unwrap(), Some(55123));
+        for bad_port in [
+            json!(0),
+            json!(UPSTREAM),
+            json!(MANAGED_UPSTREAM),
+            json!(55065),
+            json!(65536),
+            json!("55123"),
+        ] {
+            assert!(parse_internal_port(&bad_port, 55065).is_err(), "{bad_port}");
+        }
+
+        let scrubbed = redact_error("proxy http://alice:supersecret@127.0.0.1:17893 failed");
+        assert!(!scrubbed.contains("alice"));
+        assert!(!scrubbed.contains("supersecret"));
+        assert!(scrubbed.contains("http://[REDACTED]@127.0.0.1:17893"));
+
+        let mut secret = String::from("volatile-secret-bytes");
+        let ptr = secret.as_ptr();
+        let old_len = secret.len();
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
+        // SAFETY: `secret` is still alive and owns the allocation of capacity >= old_len;
+        // zeroize_string initialized all `old_len` bytes to 0 before truncating length.
+        let wiped = unsafe { std::slice::from_raw_parts(ptr, old_len) };
+        assert!(wiped.iter().all(|&b| b == 0));
+    }
+
+    #[tokio::test]
+    async fn client_with_auth_sends_basic_auth_on_connect_and_http_and_omits_when_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let n = socket.read(&mut bytes).await.unwrap();
+                captured.push(String::from_utf8_lossy(&bytes[..n]).into_owned());
+                socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            captured
+        });
+
+        // Base64("checks:tok-secret-123") == "Y2hlY2tzOnRvay1zZWNyZXQtMTIz"
+        let auth = ProxyAuth::new("checks", "tok-secret-123").unwrap();
+        let expected_hdr = "proxy-authorization: Basic Y2hlY2tzOnRvay1zZWNyZXQtMTIz";
+
+        let authed = client_with_auth(port, 2, 5, Some(&auth)).unwrap();
+        let _ = authed.get("https://not-resolvable.invalid/check").send().await;
+        let _ = authed.get("http://test.invalid/check").send().await;
+
+        let unauthed = client_with_auth(port, 2, 5, None).unwrap();
+        let _ = unauthed.get("https://not-resolvable.invalid/check").send().await;
+
+        let invalid = ProxyAuth {
+            user: "bad:user".into(),
+            pass: "pass".into(),
+        };
+        assert!(client_with_auth(port, 2, 5, Some(&invalid)).is_err());
+        assert!(resolver_client(UPSTREAM).is_err());
+        assert!(resolver_client(MANAGED_UPSTREAM).is_err());
+        assert!(resolver_client(port).is_ok());
+        assert!(resolver_client_with_auth(port, Some(&auth)).is_ok());
+
+        let requests = peer.await.unwrap();
+        assert!(requests[0].starts_with("CONNECT not-resolvable.invalid:443 HTTP/1.1\r\n"));
+        assert!(
+            requests[0].to_ascii_lowercase().contains(&expected_hdr.to_ascii_lowercase()),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[1].starts_with("GET http://test.invalid/check HTTP/1.1\r\n"));
+        assert!(
+            requests[1].to_ascii_lowercase().contains(&expected_hdr.to_ascii_lowercase()),
+            "{}",
+            requests[1]
+        );
+        assert!(requests[2].starts_with("CONNECT not-resolvable.invalid:443 HTTP/1.1\r\n"));
+        assert!(!requests[2].to_ascii_lowercase().contains("proxy-authorization"));
     }
 }

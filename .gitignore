@@ -1,6 +1,10 @@
 # Generated files and build caches
 /build/
 /checks-rs/target/
+/gateway-rs/target/
+/helper-rs/target/
+/cm-proto/target/
+/server-rs/target/
 __pycache__/
 *.py[cod]
 .DS_Store
