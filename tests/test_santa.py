@@ -85,7 +85,7 @@ class PolicyTests(unittest.TestCase):
             with patch.object(sa, 'root', return_value=alias), self.assertRaises(ValueError):
                 sa.validate_root(501)
 
-    def test_desktop_whole_update_preserves_signed_layout_and_rejects_bad_upgrade(self):
+    def test_desktop_native_update_preserves_signed_layout_and_rejects_bad_upgrade(self):
         with tempfile.TemporaryDirectory(dir='/private/tmp') as temp:
             base = Path(temp)
             source = base / 'source' / sa.MAIN
@@ -104,13 +104,19 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(target, stage / sa.MAIN)
                 self.assertEqual(target.read_bytes(), b'v1')
                 self.assertEqual(signature.call_count, 2)
-                source.write_bytes(b'v2')
+                source.write_bytes(b'external update')
+                inode = target.stat().st_ino
+                self.assertEqual(rt.stage_desktop(source).read_bytes(), b'v1')
+                self.assertEqual(target.stat().st_ino, inode)
+                # Only a native change to the protected bundle takes effect.
+                target.write_bytes(b'v2')
                 self.assertEqual(rt.stage_desktop(source).read_bytes(), b'v2')
-                signature.side_effect = [None,ValueError('bad')]
-                source.write_bytes(b'bad')
+                signature.assert_called_with(target.parents[2], rt.DESKTOP)
+                signature.side_effect = ValueError('bad')
                 with self.assertRaises(ValueError):
                     rt.stage_desktop(source)
                 self.assertEqual(target.read_bytes(), b'v2')
+                self.assertEqual(target.stat().st_ino, inode)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'APFS atomic exchange')
     def test_desktop_cache_is_reversible_and_preserves_future_updates(self):

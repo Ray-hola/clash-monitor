@@ -111,6 +111,38 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(list(self.mirror.iterdir()), [])
             self.assertEqual((self.root / 'current/Claude.zip').stat().st_mode & 0o777, 0o600)
 
+    def test_native_does_not_reinstall_or_download_even_with_pending_archive(self):
+        info = self.mirror / 'Claude.app/Contents/Info.plist'
+        info.parent.mkdir(parents=True)
+        info.write_bytes(plist('9.1.0'))
+        with patch.object(runtime, 'verify_desktop') as verify:
+            self.offer('9.0.0')
+            self.offer('9.2.0')
+            with patch.object(update, 'unpack') as unpack, patch.object(update, 'latest') as latest, \
+                    patch.object(update, 'fetch') as fetch:
+                with update.native_source(None, self.mirror, self.support) as app:
+                    self.assertEqual(app, self.mirror / 'Claude.app')
+                verify.assert_called_with(self.mirror / runtime.MAIN)
+                updater = update.Updater(native=True)
+                updater.verified_version = '9.1.0'
+                updater.run(self.support, None, 55065, '9.2.0', Mock())
+                self.assertEqual(updater.state['phase'], 'native')
+                self.assertEqual(updater.state['original'], '9.1.0')
+                with self.assertRaises(update.UpdateError):
+                    updater.start(None, self.support, None, True)
+                verify.side_effect = ValueError('invalid signature')
+                with self.assertRaises(ValueError), update.native_source(None, self.mirror, self.support):
+                    self.fail('invalid signature accepted')
+                verify.side_effect = None
+                info.write_bytes(plist('8.1.0'))
+                with self.assertRaises(update.UpdateError), update.native_source(None, self.mirror, self.support):
+                    self.fail('downgraded runtime selected')
+                with self.assertRaises(update.UpdateError), update.native_source(None, self.mirror / 'absent', self.support):
+                    self.fail('missing runtime silently restored')
+                latest.assert_not_called()
+                fetch.assert_not_called()
+                unpack.assert_not_called()
+
     def test_invalid_signature_and_changed_version_cannot_publish(self):
         with patch.object(runtime, 'verify_desktop', side_effect=ValueError('bad signature')):
             self.assertEqual(self.run_update(package()), 'failed')

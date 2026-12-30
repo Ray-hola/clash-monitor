@@ -184,8 +184,8 @@ def stage_desktop(binary):
     if directory != santa_policy.root(os.getuid()):
         raise ValueError('Santa 启动目录已变化')
     import desktop_update
-    if binary is not None:
-        verify_desktop(binary)
+    # native_source verifies the exact selected app before the copy. Existing
+    # protected installations are independent of any other downloaded copy.
     # This function runs only after the irreversible identity drop. Work on
     # an APFS clone, retaining all signatures, bundle assets and quarantine.
     with (directory / '.desktop-lock').open('a') as lock:
@@ -194,7 +194,7 @@ def stage_desktop(binary):
             stage = Path(temp)
             copy = stage / 'Claude.app'
             installed = binary.parents[2] if binary is not None else None
-            with desktop_update.source(installed, directory, support) as selected:
+            with desktop_update.native_source(installed, directory, support) as selected:
                 if selected == directory / 'Claude.app':
                     # source() already verified this exact, protected bundle.
                     bind_desktop_cache()

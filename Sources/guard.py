@@ -2,6 +2,7 @@
 """Local-only fail-closed gateway. Never opens a destination socket itself."""
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import ctypes
 import fcntl
 from functools import lru_cache
@@ -71,9 +72,39 @@ def error_kind(error):
     return type(error).__name__ if errno is None else f'{type(error).__name__} errno={errno}'
 
 
+# asyncio.to_thread copies the context, so a retry's remaining budget cannot
+# change the timeout of other probes, failover actions or concurrent clients.
+_read_deadline = ContextVar('read_deadline', default=None)
+_retry_notice = ContextVar('retry_notice', default=None)
+
+
+def read_timeout(normal):
+    deadline = _read_deadline.get()
+    if deadline is None:
+        return normal
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('原检测预算已用尽')
+    return remaining
+
+
+async def retry_read(deadline, function, *args):
+    notice = _retry_notice.get()
+    if notice:
+        notice()
+    token = _read_deadline.set(deadline)
+    try:
+        read_timeout(0)
+        result = await asyncio.to_thread(function, *args)
+        read_timeout(0)
+        return result
+    finally:
+        _read_deadline.reset(token)
+
+
 class UnixController(http.client.HTTPConnection):
     def __init__(self, path):
-        super().__init__('localhost', timeout=0.35)
+        super().__init__('localhost', timeout=read_timeout(0.35))
         self.path = str(path)
 
     def connect(self):
@@ -121,6 +152,22 @@ def validate_tun_route(device, route):
         raise ValueError('TUN 路由未生效')
 
 
+_native_route = getattr(native.lib, 'cm_tun_route', None) if native is not None else None
+if _native_route is not None:
+    _native_route.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    _native_route.restype = ctypes.c_int
+
+
+def check_kernel_route(device):
+    status = _native_route(device.encode('ascii'), max(1, int(read_timeout(.30) * 1000)))
+    if status == -2:
+        raise TimeoutError('内核路由读取超时')
+    if status == 0:
+        raise ValueError('TUN 路由未生效')
+    if status != 1:
+        raise ValueError('无法读取 TUN 实际路由')
+
+
 def inspect_tun():
     # Query the running Verge engine, never the private proxy (which has no TUN).
     connection = UnixController(clash_controller_path())
@@ -143,11 +190,14 @@ def inspect_tun():
         connection.close()
     if native is not None:
         native.check_interface(device, tun)
+        if _native_route is not None:
+            check_kernel_route(device)
+            return device
     else:
-        interface = subprocess.run(['/sbin/ifconfig', device], capture_output=True, text=True, timeout=0.3)
+        interface = subprocess.run(['/sbin/ifconfig', device], capture_output=True, text=True, timeout=read_timeout(0.3))
         if interface.returncode:
             raise ValueError(f'无法读取 TUN 设备状态（ifconfig exit={interface.returncode}）')
-    route = subprocess.run(['/sbin/route', '-n', 'get', '1.1.1.1'], capture_output=True, text=True, timeout=0.3)
+    route = subprocess.run(['/sbin/route', '-n', 'get', '1.1.1.1'], capture_output=True, text=True, timeout=read_timeout(0.3))
     if route.returncode:
         raise ValueError(f'无法读取 TUN 实际路由（route exit={route.returncode}）')
     if native is None:
@@ -157,22 +207,25 @@ def inspect_tun():
     return device
 
 
-async def _read_tun():
+async def _read_tun(deadline):
     try:
         return await asyncio.to_thread(inspect_tun)
     except (socket.timeout, TimeoutError, subprocess.TimeoutExpired) as error:
         # Retry only a timed-out read. The outer deadline and independent TUN
         # lease still apply. A disabled interface, wrong route, etc. never retry.
-        source = error.cmd[0] if isinstance(error, subprocess.TimeoutExpired) else 'Clash controller'
+        source = error.cmd[0] if isinstance(error, subprocess.TimeoutExpired) else (str(error) if str(error) == '内核路由读取超时' else 'Clash controller')
         logger.info('TUN 查询超时 · source=%s · 在原 1.1 秒预算内复查一次', source)
-        device = await asyncio.to_thread(inspect_tun)
+        device = await retry_read(deadline, inspect_tun)
         logger.info('TUN 复查成功 · device=%s', device)
         return device
 
 
 async def tun_probe():
     try:
-        device = await asyncio.wait_for(_read_tun(), 1.1)
+        deadline = time.monotonic() + 1.1
+        device = await asyncio.wait_for(_read_tun(deadline), 1.1)
+        if time.monotonic() >= deadline:
+            raise asyncio.TimeoutError()
         reason = '应用级防火墙与 GLOBAL 代理已启用' if device == APP_SCOPE else 'TUN 已启用 · ' + device
         return True, device, reason
     except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException,
@@ -271,7 +324,7 @@ def listener_json(path, managed, digest):
     if not managed:
         ruby = ('require "yaml"; require "json"; '
                 'c=YAML.load(STDIN.read); STDOUT.write(JSON.generate(c["listeners"] || []))')
-        p = subprocess.run(['/usr/bin/ruby', '-e', ruby], input=data,
+        p = subprocess.run(['/usr/bin/ruby', '--disable-gems', '-e', ruby], input=data,
                            capture_output=True, timeout=1)
         if p.returncode:
             raise ValueError('无法读取 Clash 专用入口')
@@ -283,11 +336,17 @@ def listener_json(path, managed, digest):
                        for entry in entries])
 
 
-def listener_snapshot(managed):
+def listener_snapshot(managed, *, pinned=False):
     path = managed_mihomo.runtime() / 'listeners.json' if managed else CLASH_CONFIG
     data, stamp = listener_bytes(path)
     digest = hashlib.sha256(data).digest()
-    entries = json.loads(listener_json(path, managed, digest))
+    # A pinned path uses both hashed node identities and listener metadata.
+    # Extract them from exactly the same verified bytes in one subprocess.
+    if pinned and not managed:
+        _, raw = failover.profile(path, digest)
+    else:
+        raw = listener_json(path, managed, digest)
+    entries = json.loads(raw)
     return path, stamp, digest, entries
 
 
@@ -354,11 +413,11 @@ def live_route(listeners, port, proxies=None):
     return route
 
 
-def inspect_entry(pin=None, *, enroll=False):
+def inspect_entry(pin=None, *, enroll=False, maintenance_check=None):
     managed = managed_mihomo.selected()
     port = managed_mihomo.PORT if managed else UPSTREAM_PORT
-    path, stamp, digest, listeners = listener_snapshot(managed)
     observe = pin is not None or enroll
+    path, stamp, digest, listeners = listener_snapshot(managed, pinned=observe)
     if observe and managed:
         raise ValueError('内置代理不使用外部自动切换组')
     proxies = clash_proxies() if observe else None
@@ -366,8 +425,13 @@ def inspect_entry(pin=None, *, enroll=False):
     if observe:
         group = next(i['proxy'] for i in listeners if i.get('port') == port)
         view = failover.describe(group, proxies, path, digest, pin)
+        if maintenance_check is not None:
+            # Check ownership on the same controller graph as the pinned selection.
+            maintenance_check(view, proxies, listeners)
     current = verify_snapshot(path, stamp, digest, managed)
     if current != stamp:
+        if maintenance_check is not None:
+            raise ValueError('复查期间配置重写，暂不切换')
         # The first controller read may have preceded a reload. Revalidate once
         # within the original deadline. Never retry a bad or different route.
         if live_route(listeners, port) != route:
@@ -381,16 +445,18 @@ def inspect_entry(pin=None, *, enroll=False):
 
 async def entry_probe(pin=None):
     try:
+        deadline = time.monotonic() + ENTRY_PROBE_TIMEOUT
         async def read():
-            for attempt in range(2):
-                try:
-                    return await asyncio.to_thread(inspect_entry, pin) if pin else await asyncio.to_thread(inspect_entry)
-                except (TimeoutError, socket.timeout):
-                    # Only retry a controller read timeout within the original deadline.
-                    if attempt:
-                        raise
-                    logger.info('专用入口控制器读取超时 · 在原时限内复查一次')
-        return await asyncio.wait_for(read(), ENTRY_PROBE_TIMEOUT)
+            args = (pin,) if pin else ()
+            try:
+                return await asyncio.to_thread(inspect_entry, *args)
+            except (TimeoutError, socket.timeout):
+                logger.info('专用入口控制器读取超时 · 在原时限内复查一次')
+                return await retry_read(deadline, inspect_entry, *args)
+        result = await asyncio.wait_for(read(), ENTRY_PROBE_TIMEOUT)
+        if time.monotonic() >= deadline:
+            raise asyncio.TimeoutError()
+        return result
     except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException,
             subprocess.TimeoutExpired, asyncio.TimeoutError) as e:
         detail = str(e) if isinstance(e, ValueError) else error_kind(e)
@@ -402,6 +468,7 @@ class AuditPause(NamedTuple):
     deadline: float
     timer: asyncio.TimerHandle
     checked: float
+    label: str = "系统 ps"
 
 
 class Gate:
@@ -433,6 +500,53 @@ class Gate:
         self.backend_current = None
         self.before_connect = None
         self.audit_pause = None
+        self.read_pauses = {}
+
+    def pause_reason(self):
+        if self.audit_pause:
+            return self.audit_pause.label + ' 复核中 · 已暂停转发'
+        if self.read_pauses:
+            return '、'.join(self.read_pauses.values()) + ' 复核中 · 已暂停转发'
+        return self.last_reason
+
+    @contextlib.contextmanager
+    def read_scope(self, label):
+        # A timeout freezes both directions on this gate only. Overlapping
+        # checks each own a latch. Neither resumption nor cancellation renews
+        # a lease, and an old task can never release a newer task's latch.
+        generation = self.generation
+        event = asyncio.Event()
+        def pause():
+            if generation == self.generation and self.ready:
+                self.read_pauses[event] = label
+                if self.available:
+                    self.available.clear()
+                logger.info('%s 查询超时 · 暂停双向转发，保留连接', label)
+        token = _retry_notice.set(pause)
+        try:
+            yield
+        except BaseException:
+            if event in self.read_pauses:
+                self.block(label + ' 复核中断 · 保持阻断')
+            raise
+        finally:
+            _retry_notice.reset(token)
+            if self.read_pauses.pop(event, None):
+                event.set()
+                if self.permitted():
+                    if self.available:
+                        self.available.set()
+                    logger.info('%s 复核通过 · 原连接继续转发', label)
+
+    async def wait_for_checks(self, generation):
+        while generation == self.generation:
+            if self.audit_pause:
+                await self.audit_pause.event.wait()
+            elif self.read_pauses:
+                await next(iter(self.read_pauses)).wait()
+            else:
+                return self.permitted()
+        return False
 
     def tun_current(self):
         return not self.require_tun or (self.tun_ok and time.monotonic() - self.tun_checked < TUN_LEASE)
@@ -497,7 +611,10 @@ class Gate:
         return time.monotonic() < max(self.last_success + PROXY_LEASE, self.probe_deadline)
 
     def permitted(self):
-        return (self.ready and not self.manual and self.audit_pause is None and self.proxy_current()
+        return self.audit_pause is None and not self.read_pauses and self.checks_current()
+
+    def checks_current(self):
+        return (self.ready and not self.manual and self.proxy_current()
                 and self.tun_current() and self.vpn_current()
                 and (self.backend_current is None or self.backend_current()))
 
@@ -516,6 +633,9 @@ class Gate:
         self.probe_deadline = 0.0
         self.generation += 1
         self.end_audit_pause()
+        for event in self.read_pauses:
+            event.set()
+        self.read_pauses.clear()
         self.last_reason = reason
         if self.available:
             self.available.clear()
@@ -584,17 +704,13 @@ class Gate:
                 self.block('代理连接失败 · 已断开受保护应用', error_kind(e))
                 return
             self.connections.add(upstream)
-            while self.audit_pause is not None and generation == self.generation:
-                await self.audit_pause.event.wait()
-            if generation != self.generation or not self.permitted():
+            if not await self.wait_for_checks(generation):
                 return
 
             async def pump(src, dst, direction):
                 async def forward(data):
                     # Do not forward a byte in either direction while rechecking.
-                    while self.audit_pause is not None and generation == self.generation:
-                        await self.audit_pause.event.wait()
-                    if generation != self.generation or not self.permitted():
+                    if not await self.wait_for_checks(generation):
                         return False
                     if not data:
                         if dst.can_write_eof():
@@ -782,7 +898,7 @@ class Application:
         self.code_sessions = 0
         self.santa = None
         self.claude_updates = None
-        self.desktop_updater = desktop_update.Updater()
+        self.desktop_updater = desktop_update.Updater(native=True)
         self.release_checks = update_checks.Checks(self.desktop_updater)
         self.upgrades = handoff.Center(self, HOME, SUPPORT, emit)
         self.desktop_confirmation = None
@@ -818,6 +934,7 @@ class Application:
         self.rechecking = False
         self.next_recheck = 0.0
         self.route_read_lock = None
+        self.route_batch = None
         self.admission_batch = None
 
     async def setup(self):
@@ -1073,7 +1190,7 @@ class Application:
                     runtime=self.upgrades.snapshot(),
                     check_schedule=self.release_checks.snapshot(),
                     outside_claude=-1 if self.outside_claude is None else len(self.outside_claude),
-                    reason=('系统 ps 身份复核中 · 已暂停转发' if self.gate.audit_pause else self.gate.last_reason),
+                    reason=self.gate.pause_reason(),
                     firewall=self.audit_current(), audited_processes=self.audit_count,
                     tun=tun_current, tun_device=self.gate.tun_device if tun_current else '', tun_reason=tun_reason,
                     port=self.gate.server.sockets[0].getsockname()[1],
@@ -1126,6 +1243,9 @@ class Application:
         updates = sample.get('updates')
         if updates != self.claude_updates:
             self.claude_updates = updates
+            desktop = self.desktop_updater
+            desktop.verified_version = (updates or {}).get('desktop_version', '')
+            desktop.state = dict(desktop.state, original=desktop.verified_version)
             if updates:
                 logger.log(logging.INFO if updates['ok'] else logging.WARNING,
                            'Claude 自动复核 · %s', updates['detail'])
@@ -1138,18 +1258,25 @@ class Application:
             self.audit_failed('防火墙或进程身份监测超时 · 保持阻断')
         if not firewall_watch.valid(sample, now):
             self.audit_failed('防火墙或进程身份监测已过期 · 保持阻断')
-        elif (not sample['ok'] and sample.get('recheck_ps') is True
-              and self.gate.permitted() and sample['checked'] > self.audit_stamp
-              and now - sample['checked'] < firewall_watch.RECHECK_LIMIT):
-            # Stop all forwarding immediately. The observation is not a valid
-            # heartbeat and cannot extend any lease or pause an existing timer.
-            deadline = sample['checked'] + firewall_watch.RECHECK_LIMIT
+        elif (not sample['ok'] and self.gate.audit_pause is None and self.gate.checks_current()
+              and sample['checked'] > self.audit_stamp
+              and (not self.santa_required or self.santa_state()['ok'])
+              and ((sample.get('recheck_ps') is True and not sample.get('recheck_pf')
+                    and now - sample['checked'] < firewall_watch.RECHECK_LIMIT)
+                   or (sample.get('recheck_pf') is True and not sample.get('recheck_ps')))):
+            # Neither signal is a heartbeat. One complete, newer, valid
+            # sample must arrive before BOTH the old lease and the retry cap.
+            pf = sample.get('recheck_pf') is True
+            label = 'PF' if pf else '系统 ps'
+            limit = (now + firewall_watch.PF_RECHECK_LIMIT if pf else
+                     sample['checked'] + firewall_watch.RECHECK_LIMIT)
+            deadline = min(self.audit_stamp + firewall_watch.LEASE, limit)
             timer = asyncio.get_running_loop().call_later(
-                deadline - now, self.audit_failed, '系统 ps 身份复核超时 · 保持阻断')
-            self.gate.audit_pause = AuditPause(asyncio.Event(), deadline, timer, sample['checked'])
+                deadline - now, self.audit_failed, label + ' 复核超时 · 保持阻断')
+            self.gate.audit_pause = AuditPause(asyncio.Event(), deadline, timer, sample['checked'], label)
             if self.gate.available:
                 self.gate.available.clear()
-            logger.info('系统 ps 身份复核 · 暂停转发 · %s', sample.get('reason'))
+            logger.info('%s 复核 · 暂停转发 · %s · 最多 %.0f ms', label, sample.get('reason'), (deadline-now)*1000)
         elif not sample['ok']:
             reason = str(sample.get('reason', '防火墙或进程身份异常'))
             if sample.get('recheck_ps') is True:
@@ -1169,11 +1296,12 @@ class Application:
             if pause is not None:
                 if (now >= pause.deadline or sample['checked'] <= pause.checked
                         or not self.gate.tun_current() or not self.gate.vpn_current()
-                        or not self.gate.proxy_current() or not self.backend_available()):
-                    self.audit_failed('系统 ps 复核期间保护失效或超时 · 保持阻断')
+                        or not self.gate.proxy_current() or not self.backend_available()
+                        or (self.santa_required and not self.santa_state()['ok'])):
+                    self.audit_failed(pause.label + ' 复核期间保护失效或超时 · 保持阻断')
                     return
                 self.gate.end_audit_pause()
-                logger.info('系统 ps 复核通过 · 防火墙与进程树正常，恢复转发')
+                logger.info('%s 复核通过 · 防火墙与进程树正常', pause.label)
             self.audit_stamp = sample['checked']
             self.audit_count = sample['count']
             if not self.firewall_ok:
@@ -1273,21 +1401,48 @@ class Application:
                 (self.managed_epoch is not None and managed_mihomo.generation() == self.managed_epoch))
 
     async def checked_entry(self):
-        if not self.route_pin or self.gate.upstream_port != UPSTREAM_PORT:
-            return await entry_probe()
+        gate = self.gate
+        if not self.route_pin or gate.upstream_port != UPSTREAM_PORT:
+            with gate.read_scope('代理路径'):
+                return await entry_probe()
+        # Batch only clients waiting BEFORE the next actual read. A later
+        # admission never consumes a snapshot taken before it arrived.
+        key = (gate.generation, gate.upstream_port, self.managed_epoch, self.route_pin)
+        if self.route_batch is None or self.route_batch[0] != key:
+            self.route_batch = (key, asyncio.create_task(self._route_read(key)))
+        return await asyncio.shield(self.route_batch[1])
+
+    async def _route_read(self, key):
+        gate = self.gate
+        def current():
+            return key == (gate.generation, gate.upstream_port, self.managed_epoch, self.route_pin)
         async with self.route_read_lock:
-            result = await entry_probe(self.route_pin)
-            if isinstance(result, ProxyFailure):
-                self.route_view = None
-                self.route_note = failover.INVALID if result.detail == failover.INVALID else result.reason
+            if self.route_batch and self.route_batch[1] is asyncio.current_task():
+                self.route_batch = None
+            if not current():
+                return ProxyFailure('代理路径检测已失效', '检测环境变化')
+            with gate.read_scope('专用代理路径'):
+                result = await entry_probe(self.route_pin)
+                if not current():
+                    return ProxyFailure('代理路径检测已失效', '检测环境变化')
+                if isinstance(result, ProxyFailure):
+                    self.route_view = None
+                    self.route_note = failover.INVALID if result.detail == failover.INVALID else result.reason
+                else:
+                    path, view = result
+                    previous, self.route_view = self.route_view, view
+                    if not previous or (previous.active, previous.selected) != (view.active, view.selected):
+                        logger.info('专用代理路径 · %s · %s', view.summary()['mode'], view.label)
+                    result = (path if view.automatic else
+                              ProxyFailure('专用入口回到固定节点 · 等待复核自动组', view.label))
+                # Resolve failures here, before releasing paused pumps, even
+                # if the original admission caller was cancelled.
+                if gate.ready:
+                    if isinstance(result, ProxyFailure):
+                        self.invalidate_path(result.reason, result.detail)
+                    elif self.vpn_context != (gate.tun_device, result, self.managed_epoch):
+                        self.invalidate_path('专用代理路径变化 · 重新核验出口')
                 return result
-            path, view = result
-            previous, self.route_view = self.route_view, view
-            if not previous or (previous.active, previous.selected) != (view.active, view.selected):
-                logger.info('专用代理路径 · %s · %s', view.summary()['mode'], view.label)
-            if not view.automatic:
-                return ProxyFailure('专用入口回到固定节点 · 等待复核自动组', view.label)
-            return path
 
     async def admit_route(self):
         generation = self.gate.generation
@@ -1297,7 +1452,7 @@ class Application:
             self.admission_batch = asyncio.create_task(self._admission_read())
         batch = self.admission_batch
         route = await asyncio.shield(batch)
-        if generation != self.gate.generation or not self.gate.permitted():
+        if generation != self.gate.generation:
             return False
         if isinstance(route, ProxyFailure):
             self.invalidate_path(route.reason, route.detail)
@@ -1305,7 +1460,7 @@ class Application:
         if self.vpn_context != (self.gate.tun_device, route, self.managed_epoch):
             self.invalidate_path('新连接前检测到代理路径变化 · 重新核验出口')
             return False
-        return True
+        return await self.gate.wait_for_checks(generation)
 
     async def _admission_read(self):
         self.admission_batch = None
@@ -1386,7 +1541,7 @@ class Application:
         if failure is None and self.probe_current(generation) and self.vpn_context is not None:
             route = await self.checked_entry()
             if generation != self.gate.generation:
-                return None
+                return ProxyFailure('健康检测期间保护状态已变化', '旧出口验证已撤销')
             if isinstance(route, ProxyFailure):
                 self.invalidate_path(route.reason, route.detail)
                 return route
@@ -1549,23 +1704,24 @@ class Application:
                 self.gate.tun_ok = self.gate.vpn_ok = False
                 self.good = 0
                 self.gate.block('内置 Mihomo 已重启或退出 · 重新执行保护检查')
-            ok, device, reason = await tun_probe()
-            if managed and (not epoch or managed_mihomo.generation() != epoch):
-                reason = ('系统防火墙规则发生变化' if (managed_mihomo.runtime() / 'filter-error').exists()
-                          else '内置 Mihomo 尚未就绪')
-                ok, device, reason = False, '', reason + ' · 受保护应用已断网'
-            self.managed_epoch = epoch if managed and ok else None
-            was_current = self.gate.tun_current()
-            changed = was_current and self.gate.tun_device != device
-            self.gate.update_tun(ok, device, reason)
-            if not ok or not was_current or changed:
-                self.good = 0
-                self.gate.vpn_ok = False
-                self.vpn_context = None
-                if changed and ok:
-                    self.gate.block('TUN 设备变化 · 重新验证出口')
-                if ok and self.vpn_wake:
-                    self.vpn_wake.set()
+            with self.gate.read_scope('TUN'):
+                ok, device, reason = await tun_probe()
+                if managed and (not epoch or managed_mihomo.generation() != epoch):
+                    reason = ('系统防火墙规则发生变化' if (managed_mihomo.runtime() / 'filter-error').exists()
+                              else '内置 Mihomo 尚未就绪')
+                    ok, device, reason = False, '', reason + ' · 受保护应用已断网'
+                self.managed_epoch = epoch if managed and ok else None
+                was_current = self.gate.tun_current()
+                changed = was_current and self.gate.tun_device != device
+                self.gate.update_tun(ok, device, reason)
+                if not ok or not was_current or changed:
+                    self.good = 0
+                    self.gate.vpn_ok = False
+                    self.vpn_context = None
+                    if changed and ok:
+                        self.gate.block('TUN 设备变化 · 重新验证出口')
+                    if ok and self.vpn_wake:
+                        self.vpn_wake.set()
             await asyncio.sleep(0.5)
 
     async def monitor_external_claude(self):
@@ -1757,10 +1913,12 @@ class Application:
                         self.release_checks.tick(self, SUPPORT, claude_binary, manual=True)
                         if self.console:
                             self.upgrades.tick(manual=True)
-                elif action in ('desktop-check', 'desktop-prepare', 'desktop-rollback'):
+                elif action == 'desktop-prepare':
+                    emit('info', message='请使用 Claude 菜单中的“检查更新…”，不会重新安装')
+                elif action in ('desktop-check', 'desktop-rollback'):
                     binary = claude_binary()
                     self.desktop_updater.start(self, SUPPORT, binary.parents[2] if binary else None,
-                                               action == 'desktop-prepare', action == 'desktop-rollback')
+                                               False, action == 'desktop-rollback')
                 elif action == 'desktop-cancel':
                     self.desktop_updater.cancelled = True
                 elif action == 'quit':

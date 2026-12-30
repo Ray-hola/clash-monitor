@@ -122,6 +122,35 @@ class AuditTests(unittest.TestCase):
         with snapshot(base):
             audit.verify('test', expected)
 
+    def test_pf_retries_once_only_for_timed_out_reads(self):
+        import json
+        from unittest.mock import Mock
+        for first, retries in [(audit.PFReadTimeout('read'), True),
+                               (ValueError('PF disabled'), False),
+                               (subprocess.TimeoutExpired(['ps'], 1), False)]:
+            wire = Mock()
+            with patch.object(audit, 'verify', side_effect=[first, first]), \
+                 patch.object(audit, 'time') as clock, patch.object(audit.santa_policy, 'Auditor') as santa, \
+                 self.assertRaises(InterruptedError):
+                santa.return_value.sample.return_value = None
+                clock.clock_gettime.return_value = 100
+                clock.sleep.side_effect = InterruptedError
+                audit.serve(wire, 501, ['a', 'b'])
+            samples = [json.loads(c.args[0]) for c in wire.sendall.call_args_list]
+            self.assertEqual(len(samples), 1 + int(retries))
+            self.assertFalse(samples[-1].get('recheck_pf'))
+            self.assertFalse(samples[-1]['ok'])
+
+    def test_explicit_pf_failure_beats_concurrent_timeout(self):
+        def query(args, expected):
+            if args[0] == '-s':
+                raise audit.PFReadTimeout('read')
+            if args[0] == '-a':
+                raise ValueError('anchor changed')
+        with audit.ThreadPoolExecutor(3) as pool, patch.object(audit, '_read_pf', side_effect=query):
+            with self.assertRaisesRegex(ValueError, 'anchor changed'):
+                audit.verify('test', ['a', 'b'], pool)
+
     def test_cooldowns_are_independent_bounded_and_never_reset_by_skips(self):
         schedule = ExitBackoff()
         def record(name='IPinfo', kind='http_status', seconds=None):
@@ -229,6 +258,48 @@ class StreamAuditTests(unittest.IsolatedAsyncioTestCase):
         self.app.audit_sample(dict(ok=True, count=1, checked=earlier))
         self.assertFalse(self.app.audit_current())
         self.assertFalse(self.gate.permitted())
+        await self.roundtrip(self.other)
+
+    async def test_pf_timeout_freezes_both_directions_and_restores_same_stream(self):
+        g = self.gate
+        generation, stamp = g.generation, self.app.audit_stamp
+        self.app.audit_sample(dict(ok=False, recheck_pf=True, reason='PF', checked=audit.now()))
+        self.assertFalse(g.permitted())
+        self.assertEqual(stamp, self.app.audit_stamp)
+        sent = g.upload, g.download
+        self.stream[1].write(b'upload')
+        self.echo_writers[0].write(b'download')
+        await self.roundtrip(self.other)
+        self.assertEqual(sent, (g.upload, g.download))
+        self.app.audit_sample(dict(ok=True, count=2, checked=audit.now()))
+        self.assertEqual(generation, g.generation)
+        self.assertEqual(await asyncio.wait_for(self.stream[0].readexactly(14), 1), b'downloadupload')
+
+    async def test_pf_retry_is_clipped_to_original_lease_and_cannot_replay(self):
+        self.app.audit_stamp = audit.now() - audit.LEASE + .20
+        sample = dict(ok=False, recheck_pf=True, reason='PF', checked=audit.now())
+        self.app.audit_sample(sample)
+        self.assertLessEqual(self.gate.audit_pause.deadline, self.app.audit_stamp + audit.LEASE)
+        self.app.audit_sample(dict(ok=True, checked=sample['checked'], count=2))
+        self.assertFalse(self.gate.ready)
+        self.assertEqual(await asyncio.wait_for(self.stream[0].read(1), 1), b'')
+
+    async def test_pending_pf_and_controller_reads_must_both_pass(self):
+        import guard
+        with self.gate.read_scope('TUN'):
+            guard._retry_notice.get()()
+            self.app.audit_sample(dict(ok=False, recheck_pf=True, reason='PF', checked=audit.now()))
+            self.app.audit_sample(dict(ok=True, count=2, checked=audit.now()))
+            self.assertFalse(self.gate.permitted())
+            await self.roundtrip(self.other)
+        await self.roundtrip(self.stream)
+
+    async def test_explicit_failure_wins_during_pf_retry(self):
+        self.app.audit_sample(dict(ok=False, recheck_pf=True, reason='PF', checked=audit.now()))
+        self.app.audit_sample(dict(ok=False, reason='rules changed', checked=audit.now()))
+        self.assertFalse(self.gate.ready)
+        self.assertFalse(self.app.audit_current())
+        self.assertEqual(await asyncio.wait_for(self.stream[0].read(1), 1), b'')
         await self.roundtrip(self.other)
 
     def pause(self):

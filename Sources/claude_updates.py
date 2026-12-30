@@ -82,12 +82,17 @@ def user_task(uid, home, action, *args):
     result = subprocess.run(['/usr/bin/python3', '-IB', str(Path(__file__).resolve()),
                              action, *args], user=uid, group=gid, extra_groups=[gid],
                             cwd='/', env={'PATH': '/usr/bin:/bin', 'HOME': str(home)},
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=48)
     if result.returncode:
         raise ValueError({10: '桌面程序未通过官方签名复核', 11: '内置 CLI 切换失败，原件已保留',
                           12: '专用身份或缓存路径异常', 13: '桌面程序正在启动，稍后重试'
                           }.get(result.returncode, '专用组复核失败，退出码 %d' % result.returncode))
+    if action == 'desktop':
+        version = result.stdout.decode('ascii').strip()
+        if not re.fullmatch(r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', version):
+            raise ValueError('桌面程序版本信息无效')
+        return version
 
 
 def run_user(args):
@@ -101,7 +106,12 @@ def run_user(args):
                        private / 'Claude.app'):
             return 12
         try:
+            import desktop_update
+            version = desktop_update.version(app)
             runtime.verify_desktop(app / 'Contents/MacOS/Claude')
+            if desktop_update.version(app) != version:
+                return 10
+            print(version)
         except (ValueError, OSError, subprocess.SubprocessError):
             return 10
         return 0
@@ -128,8 +138,8 @@ def run_user(args):
 
 def review(uid, home, kind, path, current):
     if kind in ('desktop', 'mirror'):
-        user_task(uid, home, 'desktop', str(path))
-        return '签名已复核', None
+        version = user_task(uid, home, 'desktop', str(path))
+        return '签名已复核', version
     bundle = kind == 'bundle'
     if path.is_symlink():
         if not bundle:
@@ -179,6 +189,7 @@ class Monitor:
         self.result = dict(ok=True, detail='正在检查已安装版本')
         self.last = '已启用自动复核'
         self.lease = 0
+        self.desktop_version = ''
 
     def allowed(self):
         return (self.lease > time.monotonic() and os.geteuid() == 0
@@ -199,6 +210,8 @@ class Monitor:
                     continue
                 previous = self.outputs.get(key)
                 if self.seen.get(key) != mark or (previous and stamp(previous[0]) != previous[1]):
+                    if kind == 'mirror':
+                        self.desktop_version = ''
                     self.outputs.pop(key, None)
                     self.seen[key] = mark
                     self.pending[key] = (now + SETTLE, 0)
@@ -220,7 +233,10 @@ class Monitor:
                 after = fingerprint(kind, path)
                 if after != mark and not (was_bundle and path.is_symlink()):
                     continue
-                if output is not None:
+                if kind in ('desktop', 'mirror'):
+                    if kind == 'mirror':
+                        self.desktop_version = output
+                elif output is not None:
                     if kind == 'bundle' and linked_snapshot(path, self.uid) / published.EXE != output:
                         raise ValueError('内置程序在复核期间已切换')
                     self.outputs[key] = (output, stamp(output))
@@ -235,6 +251,8 @@ class Monitor:
                 self.pending[key] = (time.monotonic() + delay, attempt + 1)
                 self.failed[key] = f'{LABELS[kind]} · {message(exc)} · {delay} 秒后重试'
         for key in (set(self.seen) | set(self.pending)) - live:
+            if key[0] == 'mirror':
+                self.desktop_version = ''
             self.seen.pop(key, None)
             self.pending.pop(key, None)
             self.failed.pop(key, None)
@@ -245,6 +263,8 @@ class Monitor:
             self.result = dict(ok=True, detail='正在复核 Claude 更新')
         else:
             self.result = dict(ok=True, detail=self.last)
+        if self.desktop_version:
+            self.result = dict(self.result, desktop_version=self.desktop_version)
 
     def loop(self):
         while True:

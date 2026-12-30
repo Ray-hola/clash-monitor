@@ -345,6 +345,22 @@ class TunStateTests(unittest.TestCase):
 
 
 class TunProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_route_only_timeouts_retry_and_never_fall_back_on_mismatch(self):
+        import guard
+        def inspect():
+            guard.check_kernel_route('utun4')
+            return 'utun4'
+        for observed, ok, count in [([-2, 1], True, 2), ([-2, 0], False, 2),
+                                    ([0], False, 1), ([-1], False, 1), ([-2, -2], False, 2)]:
+            with patch('guard.inspect_tun', side_effect=inspect), \
+                 patch('guard._native_route', side_effect=observed) as read:
+                result = await tun_probe()
+                self.assertEqual(result[0], ok)
+                self.assertEqual(read.call_count, count)
+                self.assertEqual(read.call_args_list[0].args, (b'utun4', 300))
+                if count == 2:
+                    self.assertLessEqual(read.call_args.args[1], 1100)
+
     async def test_unreachable_controller_and_invalid_payload_fail_closed(self):
         for error in (OSError('controller unavailable'), ValueError('Clash 未启用 TUN')):
             with patch('guard.inspect_tun', side_effect=error):

@@ -1,5 +1,6 @@
 """Read-only PF audit with a separate, session-scoped Claude snapshot worker."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 import ctypes
 import hashlib
@@ -23,6 +24,7 @@ import claude_updates
 
 INTERVAL = 0.75
 LEASE = 2.5
+PF_RECHECK_LIMIT = 0.65
 RECHECK_LIMIT = 0.20
 EXIT_WAIT_LIMIT = 0.12
 
@@ -89,31 +91,55 @@ class Receiver:
             raise
 
 
-def signature(anchor):
-    def read(*args):
+class PFReadTimeout(TimeoutError):
+    """Only a timeout from a read-only PF command qualifies for one resample."""
+
+
+def _read_pf(args, expected):
+    try:
         p = subprocess.run(['/sbin/pfctl', *args], text=True, capture_output=True, timeout=1)
-        if p.returncode:
-            raise ValueError('PF 状态查询失败 ' + ' '.join(args))
-        return p.stdout
-
-    if 'Status: Enabled' not in read('-s', 'info'):
-        raise ValueError('系统防火墙 PF 已关闭')
-    parent = read('-sr')
-    if 'anchor "com.apple/*"' not in parent or any(
-            line.startswith(('pass ', 'block ')) for line in parent.splitlines()):
+    except subprocess.TimeoutExpired as exc:
+        raise PFReadTimeout('PF 只读查询超时（1 秒）' + ' '.join(args)) from exc
+    if p.returncode:
+        raise ValueError('PF 状态查询失败 ' + ' '.join(args))
+    if args[0] == '-s':
+        if 'Status: Enabled' not in p.stdout:
+            raise ValueError('系统防火墙 PF 已关闭')
+        return
+    parent = args[0] == '-sr'
+    if parent and ('anchor "com.apple/*"' not in p.stdout or any(
+            line.startswith(('pass ', 'block ')) for line in p.stdout.splitlines())):
         raise ValueError('PF 顶层规则或系统锚点异常')
-    rules = read('-a', anchor, '-sr')
-    if not rules.strip():
+    if not p.stdout.strip():
         raise ValueError('专用防火墙锚点已清空')
-    return [hashlib.sha256(part.encode()).hexdigest() for part in (parent, rules)]
+    digest = hashlib.sha256(p.stdout.encode()).hexdigest()
+    if expected is not None and digest != expected:
+        raise ValueError('PF 顶层规则已变化' if parent else '专用防火墙规则已变化')
+    return digest
 
 
-def verify(anchor, expected):
-    parent, rules = signature(anchor)
-    if parent != expected[0]:
-        raise ValueError('PF 顶层规则已变化')
-    if rules != expected[1]:
-        raise ValueError('专用防火墙规则已变化')
+def signature(anchor):
+    _read_pf(('-s', 'info'), None)
+    return [_read_pf(('-sr',), None), _read_pf(('-a', anchor, '-sr'), None)]
+
+
+def verify(anchor, expected, pool=None):
+    reads = [(('-s', 'info'), None), (('-sr',), expected[0]), (('-a', anchor, '-sr'), expected[1])]
+    if pool is None:
+        for args, digest in reads:
+            _read_pf(args, digest)
+        return
+    # Do not add three scheduler delays to the age of one heartbeat. Every
+    # read validates its own result. A real mismatch wins over a timeout.
+    jobs = [pool.submit(_read_pf, *item) for item in reads]
+    timeout = None
+    for job in as_completed(jobs):
+        try:
+            job.result()
+        except PFReadTimeout as exc:
+            timeout = exc
+    if timeout:
+        raise timeout
 
 
 class RecheckPS(ValueError):
@@ -241,28 +267,38 @@ def serve(channel, uid, expected):
         updates = claude_updates.Monitor(uid, pathlib.Path(pwd.getpwuid(uid).pw_dir))
         updates.start()
     channel.settimeout(LEASE)
-    rechecking = False
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix='pf-read') as pool:
+        _sample(channel, uid, expected, tree, santa, updates, pool)
+
+
+def _sample(channel, uid, expected, tree, santa, updates, pool):
+    rechecking = retry_pf = False
     while True:
         started = now()
         try:
-            verify(f'com.apple/clashforclaude-{uid}', expected)
+            verify(f'com.apple/clashforclaude-{uid}', expected, pool)
             sample = dict(ok=True, count=tree.inspect())
             if rechecking and recheck_pid in tree.known:
                 raise ValueError(f'系统 ps 复核时原进程仍在保护组中 pid={recheck_pid}')
+        except PFReadTimeout as e:
+            sample = dict(ok=False, reason=str(e), recheck_pf=not (rechecking or retry_pf))
         except RecheckPS as e:
             recheck_pid = e.pid
             reason = f'{e} · 系统 ps 复核仍异常' if rechecking else str(e)
-            sample = dict(ok=False, reason=reason, recheck_ps=not rechecking)
+            sample = dict(ok=False, reason=reason, recheck_ps=not (rechecking or retry_pf))
         except (ValueError, OSError, subprocess.SubprocessError) as e:
             sample = dict(ok=False, reason=str(e)[:250])
         sample['santa'] = santa.sample()
         if updates:
             valid_policy = sample['ok'] and (sample['santa'] or {}).get('ok')
-            updates.lease = time.monotonic() + LEASE if valid_policy else 0
+            updates.lease = time.monotonic() + max(0, started + LEASE - now()) if valid_policy else 0
             sample['updates'] = updates.result
         sample['checked'] = started
         channel.sendall(json.dumps(sample).encode() + b'\n')
         rechecking = sample.get('recheck_ps', False)
+        retry_pf = sample.get('recheck_pf', False)
+        if retry_pf:
+            continue
         if rechecking:
             wait_for_exit(recheck_pid, started)
         else:

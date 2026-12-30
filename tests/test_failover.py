@@ -123,6 +123,65 @@ class TrustTests(Config, unittest.TestCase):
         self.assertEqual(self.nodes, NODES)
         self.assertEqual([c.args[2] for c in self.api.call_args_list if c.args[1]=='PUT'], ['/proxies/mine'])
 
+    def test_shared_fallback_allows_only_restoring_the_private_selector(self):
+        self.nodes['GLOBAL'].update(now='switch', all=['mine', 'switch', 'aa'])
+        expected = copy.deepcopy(self.nodes)
+        self.nodes['mine']['now'] = 'bb'
+        view = guard.inspect_entry(pin=self.pin)[1]
+        self.assertIn('已恢复可信自动组', failover.maintain(guard, view, lambda: True))
+        self.assertEqual(self.nodes, expected)
+        # An already automatic shared fallback must not be actively probed.
+        with self.assertRaisesRegex(ValueError, failover.UNSHARED):
+            failover.maintain(guard, self.view, lambda: True)
+        self.assertEqual([c.args[2] for c in self.api.call_args_list if c.args[2] != '/configs'],
+                         ['/proxies/mine'])
+
+    def test_shared_selector_or_drift_during_fixed_choice_never_write(self):
+        self.nodes['mine']['now'] = 'bb'
+        self.nodes['GLOBAL'].update(now='switch', all=['mine', 'switch', 'aa'])
+        view = guard.inspect_entry(pin=self.pin)[1]
+        base = copy.deepcopy(self.nodes)
+        for case in ('direct', 'group', 'dialer', 'pool_dialer', 'invalid_leaf', 'selection', 'pin'):
+            with self.subTest(case=case):
+                self.nodes = copy.deepcopy(base)
+                if case == 'direct':
+                    self.nodes['GLOBAL']['now'] = 'mine'
+                elif case == 'group':
+                    self.nodes['other'] = dict(type='Selector', now='aa', all=['aa', 'mine'])
+                elif case == 'dialer':
+                    self.nodes['other'] = {'type':'Vless', 'dialer-proxy':'mine'}
+                elif case == 'pool_dialer':
+                    self.nodes['other'] = {'type':'Vless', 'dialer-proxy':'switch'}
+                elif case == 'invalid_leaf':
+                    self.nodes['switch']['now'] = 'DIRECT'
+                elif case == 'selection':
+                    self.nodes['mine']['now'] = 'aa'
+                else:
+                    self.doc['proxies'][1]['uuid'] = 'replaced'
+                    self.write()
+                with self.assertRaises(ValueError):
+                    failover.maintain(guard, view, lambda: True)
+        self.assertTrue(all(c.args[2]=='/configs' for c in self.api.call_args_list))
+
+    def test_manual_stop_during_selector_review_cancels_write(self):
+        self.nodes['mine']['now'] = 'bb'
+        self.nodes['GLOBAL'].update(now='switch', all=['mine', 'switch', 'aa'])
+        view = guard.inspect_entry(pin=self.pin)[1]
+        with self.assertRaisesRegex(ValueError, '暂停复查'):
+            failover.maintain(guard, view, Mock(side_effect=[True, False]))
+        self.assertTrue(all(c.args[1] == 'GET' for c in self.api.call_args_list))
+
+    def test_controller_ack_without_readback_is_not_recovery(self):
+        self.nodes['mine']['now'] = 'bb'
+        self.nodes['GLOBAL'].update(now='switch', all=['mine', 'switch', 'aa'])
+        view = guard.inspect_entry(pin=self.pin)[1]
+        self.api.side_effect = lambda core, method, path, payload=None: (
+            {} if method == 'PUT' else self.request(core, method, path, payload))
+        with self.assertRaisesRegex(ValueError, '路径已变化'):
+            failover.maintain(guard, view, lambda: True)
+        self.assertEqual([c.args[2] for c in self.api.call_args_list if c.args[1]=='PUT'], ['/proxies/mine'])
+        self.assertEqual(self.nodes['mine']['now'], 'bb')
+
     def test_shared_global_rule_mode_and_drift_never_write(self):
         self.assertFalse(failover.isolated(self.view, self.nodes, ENTRY, 'rule'))
         self.assertFalse(failover.isolated(self.view, self.nodes, ENTRY + ENTRY, 'global'))
@@ -233,6 +292,14 @@ class StreamTests(Config, unittest.IsolatedAsyncioTestCase):
 
     async def test_new_route_cannot_send_before_new_exit_and_two_https_checks(self):
         self.nodes['switch']['now']='bb'
+        await self.check_recovery()
+
+    async def test_shared_pool_restore_rechecks_exit_even_when_original_route_returns(self):
+        self.nodes['GLOBAL'].update(now='switch', all=['mine', 'switch', 'aa'])
+        self.nodes['mine']['now'] = 'bb'
+        await self.check_recovery(restore=True)
+
+    async def check_recovery(self, restore=False):
         before=self.open.await_count
         r,w=await self.client(self.port)
         self.assertEqual(await asyncio.wait_for(r.read(1),1),b'')
@@ -241,6 +308,15 @@ class StreamTests(Config, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.g.vpn_ok)
         self.assertFalse(self.g.permitted())
         await self.round_trip(self.ordinary)
+        if restore:
+            await self.app.recheck_pool()
+            self.assertEqual(self.nodes['mine']['now'], 'switch')
+            self.assertEqual(self.nodes['GLOBAL']['now'], 'switch')
+            self.assertEqual(await self.app.checked_entry(), self.route)
+            self.assertFalse(self.g.permitted())
+            self.assertFalse(self.g.vpn_ok)
+            self.assertIsNone(self.app.vpn_context)
+            await self.round_trip(self.ordinary)
         self.app.vpn_context=('utun2',await self.app.checked_entry(),None)
         self.g.update_vpn(dict(ok=True,reason='test'))
         self.app.vpn_result=dict(ok=True)
@@ -275,6 +351,33 @@ class StreamTests(Config, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.app.admit_route())
             self.assertEqual(read.call_count,2)
         await self.round_trip((self.r,self.w))
+
+    async def test_path_and_admission_waiters_share_only_the_next_fresh_snapshot(self):
+        with patch.object(guard, 'inspect_entry', wraps=guard.inspect_entry) as query:
+            results = await asyncio.gather(*(self.app.checked_entry() for _ in range(64)))
+            self.assertEqual(results, [self.route] * 64)
+            self.assertEqual(query.call_count, 1)
+            self.nodes['switch']['now'] = 'bb'
+            self.assertFalse(await self.app.admit_route())
+            self.assertEqual(query.call_count, 2)
+            self.assertFalse(self.g.permitted())
+
+    async def test_controller_retry_uses_remaining_time_and_real_change_wins(self):
+        observed = []
+        def read():
+            observed.append(guard.read_timeout(.35))
+            if len(observed) == 1:
+                raise TimeoutError()
+            self.assertFalse(self.g.permitted())
+            self.nodes['switch']['now'] = 'bb'
+            return self.nodes
+        with patch('guard.clash_proxies', side_effect=read):
+            self.assertFalse(await self.app.admit_route())
+        self.assertEqual(observed[0], .35)
+        self.assertGreater(observed[1], .35)
+        self.assertLessEqual(observed[1], guard.ENTRY_PROBE_TIMEOUT)
+        self.assertFalse(self.g.ready)
+        await self.round_trip(self.ordinary)
 
     async def test_manual_block_and_active_gate_forbid_maintenance(self):
         await self.app.recheck_pool()
@@ -346,6 +449,12 @@ class StreamTests(Config, unittest.IsolatedAsyncioTestCase):
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_fixed_choice_after_reload_is_corrected_while_closed_only(self):
+        await self.check_restore('aa')
+
+    async def test_global_points_to_downstream_pool_after_reload(self):
+        await self.check_restore('switch')
+
+    async def check_restore(self, global_target):
         # Exercise real Unix HTTP and controller readback with no live config.
         with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
             path = Path(tmp, 'config.yaml')
@@ -353,6 +462,8 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
                 dict(type='vless',name=n,server=n+'.test',port=443) for n in ('aa','bb')])))
             sock = Path(tmp, 'test.sock')
             nodes = copy.deepcopy(NODES)
+            nodes['GLOBAL'].update(now=global_target, all=['mine', 'switch', 'aa'])
+            expected = copy.deepcopy(nodes)
             writes = []
             app = guard.Application()
             gate = app.gate = guard.Gate(7893,require_tun=True,require_vpn=True)
@@ -388,7 +499,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(gate.permitted())
                     await app.recheck_pool()
                     self.assertEqual(writes,[('PUT','/proxies/mine',{'name':'switch'},False,True)])
-                    self.assertEqual(nodes['GLOBAL'],NODES['GLOBAL'])
+                    self.assertEqual(nodes, expected)
                     self.assertEqual(key,await app.checked_entry())
                     self.assertFalse(gate.permitted())
                     self.assertFalse(gate.vpn_ok)

@@ -53,7 +53,7 @@ def enroll(core):
 
 
 @lru_cache(maxsize=4)
-def _definitions(path, digest):
+def profile(path, digest):
     # Digest inline proxy definitions separately so harmless edits outside
     # this group do not require re-enrollment. No credentials in the cache.
     with path.open('rb') as stream:
@@ -71,12 +71,18 @@ seen = {}
   raise 'duplicate' if seen.key?(k)
   seen[k] = [p.fetch('type').downcase, Digest::SHA256.hexdigest(JSON.generate(p.sort.to_h))]
 end
-puts JSON.generate(seen)
+listeners = (c['listeners'] || []).map do |entry|
+  raise 'invalid listener' unless entry.is_a?(Hash)
+  entry.select { |key,_| %w[port listen type proxy].include?(key) }
+end
+puts JSON.generate([seen, listeners])
 '''
-    result = subprocess.run(['/usr/bin/ruby', '-e', ruby], input=data, capture_output=True, timeout=1)
+    result = subprocess.run(['/usr/bin/ruby', '--disable-gems', '-e', ruby], input=data, capture_output=True, timeout=1.8)
     if result.returncode:
         raise ValueError(INVALID)
-    return json.loads(result.stdout)
+    definitions, listeners = json.loads(result.stdout)
+    # Do not expose a mutable cached list to the route checker.
+    return definitions, json.dumps(listeners)
 
 
 @dataclass(frozen=True)
@@ -118,7 +124,7 @@ def describe(group, proxies, path, digest, pin):
             or len(set(members)) != len(members) or auto['now'] not in members
             or root['now'] not in (*members, pool) or root.get('dialer-proxy') or auto.get('dialer-proxy')):
         raise ValueError(INVALID)
-    defs = _definitions(path, digest)
+    defs, _ = profile(path, digest)
     approved, states = [], []
     url = auto.get('testUrl') or ''
     for name in members:
@@ -139,13 +145,20 @@ def describe(group, proxies, path, digest, pin):
     return View(actual, group, pool, members, root['now'], active, tuple(states), url)
 
 
-def isolated(view, proxies, listeners, mode):
+def isolated(view, proxies, listeners, mode, *, restore_selector=False):
     # Rule mode may share this group even without another listener.
     if mode != 'global' or len(listeners) != 1 or listeners[0].get('proxy') != view.group:
         return False
     protected = {view.group, view.fallback}
     glob = proxies.get('GLOBAL', {}).get('now')
-    if not glob or glob in protected or glob not in proxies or proxies[glob].get('all'):
+    if not glob or glob == view.group or glob not in proxies:
+        return False
+    # GLOBAL -> fallback does not traverse the private selector. Only allow
+    # restoring that selector, never testing or modifying the shared pool.
+    if glob == view.fallback:
+        if not restore_selector or proxies[glob].get('type', '').lower() != 'fallback':
+            return False
+    elif proxies[glob].get('all'):
         return False
     for k, p in proxies.items():
         if p.get('dialer-proxy') in protected:
@@ -172,26 +185,32 @@ def _request(core, method, path, payload=None, timeout=0.6):
 
 def maintain(core, observed, still_blocked):
     """Called only behind an explicit gate barrier. No route is admitted here."""
-    def current():
+    def current(expected):
         if not still_blocked() or core.managed_mihomo.selected():
             raise ValueError('暂停复查')
         mode = _request(core, 'GET', '/configs').get('mode')
-        proxies = core.clash_proxies()
-        listeners = core.entry_listeners()
-        core.validate_entry(listeners, proxies, core.UPSTREAM_PORT)
-        if not isolated(observed, proxies, listeners, mode):
-            raise ValueError(UNSHARED)
-        _, live = core.inspect_entry(pin=observed.pin)
-        if live.selected != observed.selected or not still_blocked():
-            raise ValueError('路径已变化，重新核验')
-        return live
+        global_selection = None
 
-    live = current()
+        def check(view, proxies, listeners):
+            nonlocal global_selection
+            if not isolated(view, proxies, listeners, mode, restore_selector=not observed.automatic):
+                raise ValueError(UNSHARED)
+            global_selection = proxies['GLOBAL']['now']
+
+        _, live = core.inspect_entry(pin=observed.pin, maintenance_check=check)
+        if not still_blocked() or core.managed_mihomo.selected():
+            raise ValueError('暂停复查')
+        if live.selected != expected:
+            raise ValueError('路径已变化，重新核验')
+        return live, global_selection
+
+    live, global_before = current(observed.selected)
     if not live.automatic:
         # Clash Verge can restore a previously persisted fixed choice on reload.
         _request(core, 'PUT', '/proxies/' + quote(live.group, safe=''), {'name':live.fallback})
-        if not core.inspect_entry(pin=live.pin)[1].automatic:
-            raise ValueError('自动切换组恢复未确认')
+        _, global_after = current(live.fallback)
+        if global_before != global_after:
+            raise ValueError('复查期间全局路径发生变化')
         return '已恢复可信自动组，等待重新核验出口'
     # Use the group's existing public connectivity test, never an arbitrary
     # subscription URL. Test individual leaves: /group/.../delay clears selection.
@@ -199,7 +218,7 @@ def maintain(core, observed, still_blocked):
         return '沿用代理组自身的定期检测'
     tested = 0
     for name in (live.active, *(n for n in live.members if n != live.active)):
-        current()
+        current(observed.selected)
         try:
             result = _request(core, 'GET', '/proxies/' + quote(name, safe='') + '/delay?' +
                               urlencode({'url':live.url, 'timeout':3500, 'expected':'204'}), timeout=4)

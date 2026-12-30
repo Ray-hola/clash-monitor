@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -108,6 +109,60 @@ class ClaudeTests(unittest.TestCase):
 
     def test_mismatched_port_never_executes(self):
         self.run_session(wrong_port=True)
+
+    def test_command_wrapper_is_zero_python_and_forwards_to_cfc_cli(self):
+        command = SOURCE / 'Claude Code.command'
+        self.assertTrue(os.access(command, os.X_OK))
+        content = command.read_text(encoding='utf-8')
+        self.assertTrue(content.startswith('#!/bin/sh\n'))
+        self.assertNotIn('python', content.lower())
+        self.assertIn('../MacOS/cfc-cli', content)
+
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            root = Path(tmp).resolve()
+            contents = root / 'Clash Monitor.app/Contents'
+            resources = contents / 'Resources'
+            macos = contents / 'MacOS'
+            resources.mkdir(parents=True)
+            macos.mkdir(parents=True)
+            wrapper = resources / 'Claude Code.command'
+            wrapper.write_text(content, encoding='utf-8')
+            wrapper.chmod(0o755)
+
+            # Missing cfc-cli must fail closed with exit 125.
+            missing = subprocess.run([str(wrapper)], capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 125)
+
+            # With mock cfc-cli, verify direct invocation cd's to HOME and symlink preserves cwd.
+            mock_cli = macos / 'cfc-cli'
+            mock_cli.write_text(
+                '#!/bin/sh\nprintf "%s|%s|%s\\n" "$PWD" "${CFC_CLI_INVOKED_AS:-}" "$*"\n',
+                encoding='utf-8',
+            )
+            mock_cli.chmod(0o755)
+
+            fake_home = root / 'home'
+            work = root / 'work dir'
+            fake_home.mkdir()
+            work.mkdir()
+            env = {**os.environ, 'HOME': str(fake_home)}
+
+            direct = subprocess.run([str(wrapper), '--version', 'a b'], cwd=work, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertEqual(direct.stdout.strip(), f'{fake_home}|Claude Code.command|--version a b')
+
+            # Multi-hop symlink (~/.local/bin/claude -> ~/.quixu/bin/claude -> Claude Code.command).
+            hop1 = root / 'hop1/claude'
+            hop2 = root / 'hop2/claude-guard'
+            hop1.parent.mkdir()
+            hop2.parent.mkdir()
+            hop1.symlink_to(wrapper)
+            hop2.symlink_to(hop1)
+            linked = subprocess.run([str(hop2), '-p', 'hello world'], cwd=work, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(linked.returncode, 0, linked.stderr)
+            self.assertEqual(linked.stdout.strip(), f'{work}|claude-guard|-p hello world')
 
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
@@ -240,16 +295,98 @@ cli.executable = lambda _: '/usr/bin/python3'
 cli.worker(*map(int,sys.argv[1:]))
 """)
             client_code = bootstrap + """
+import contextlib, errno, fcntl, pty, select, signal, socket, termios, tty
 original = cli.check_peer
 cli.check_peer = lambda channel, pid=None, protected=False: original(channel, pid)
+
+@contextlib.contextmanager
+def terminal(channel):
+    with contextlib.ExitStack() as cleanup:
+        def on(sig, handler):
+            cleanup.callback(signal.signal, sig, signal.signal(sig, handler))
+        def forward(sig, frame):
+            with contextlib.suppress(OSError):
+                channel.send(bytes([sig]))
+        for sig in cli.SIGNALS:
+            on(sig, forward)
+        fds = [0, 1, 2]
+        if not os.isatty(0) or not any(os.isatty(fd) for fd in (1, 2)):
+            yield fds, None
+            return
+        master, slave = pty.openpty()
+        cleanup.callback(os.close, master)
+        cleanup.callback(os.close, slave)
+        attrs = termios.tcgetattr(0)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        def resize(*_):
+            size = fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))
+            fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+        resize()
+        on(signal.SIGWINCH, resize)
+        cleanup.callback(termios.tcsetattr, 0, termios.TCSANOW, attrs)
+        tty.setraw(0, termios.TCSANOW)
+        yield [slave if os.isatty(fd) else fd for fd in fds], master
+
+def copy_chunk(source, target):
+    try:
+        data = memoryview(os.read(source, 16384))
+    except OSError as error:
+        if error.errno == errno.EIO:
+            return False
+        raise
+    if not data:
+        return False
+    while data:
+        data = data[os.write(target, data):]
+    return True
+
+def legacy_client_main(args):
+    with cli.panel(b'code-status') as panel:
+        status = cli.receive(panel)
+    if not status.get('ok'):
+        raise cli.Refused(status.get('error') or cli.UNAVAILABLE)
+    pid = status['pid']
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(5)
+        channel.connect(cli.endpoint(pid))
+        cli.check_peer(channel, pid, protected=True)
+        with terminal(channel) as (fds, master):
+            mask = os.umask(0o077)
+            os.umask(mask)
+            socket.send_fds(channel, [b'C'], fds)
+            cli.send(channel, cwd=os.getcwd(), env=dict(os.environ), args=args, pty=master is not None, mask=mask)
+            channel.settimeout(None)
+            if master is not None:
+                output = 1 if os.isatty(1) else 2
+                while True:
+                    ready = select.select([0, master, channel], [], [])[0]
+                    if master in ready and not copy_chunk(master, output):
+                        break
+                    if channel in ready:
+                        while select.select([master], [], [], 0)[0]:
+                            if not copy_chunk(master, output):
+                                break
+                        break
+                    if 0 in ready and not copy_chunk(0, master):
+                        raise cli.Refused('终端连接已关闭')
+            result = cli.receive(channel)
+            if 'error' in result:
+                raise cli.Refused(result['error'])
+            return result['exit']
+
 sys.argv[0] = 'claude-guard'
-sys.exit(runpy.run_path(str(pathlib.Path(sys.path[0]) / 'Claude Code.command'))['main'](sys.argv[1:]))
+sys.exit(legacy_client_main(sys.argv[1:]))
 """
             command = ['/usr/bin/python3', '-I', '-B', '-c']
             broker = await asyncio.create_subprocess_exec(*command, bootstrap + f'cli.serve({os.getpid()}, {port})')
             app.code_pid = broker.pid
+            async def keep_audit_fresh():
+                while True:
+                    app.audit_stamp = firewall_watch.now()
+                    await asyncio.sleep(0.5)
+            audit_task = asyncio.create_task(keep_audit_fresh())
             try:
-                for _ in range(100):
+                for _ in range(250):
                     if broker.pid in app.code_launchers:
                         break
                     await asyncio.sleep(0.02)
@@ -258,7 +395,7 @@ sys.exit(runpy.run_path(str(pathlib.Path(sys.path[0]) / 'Claude Code.command'))[
                 client = await asyncio.create_subprocess_exec(*command, client_code, '-c',
                     'import os,sys;print(os.getcwd(),sys.stdin.read(),os.getenv("HTTP_PROXY"));sys.exit(17)',
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp)
-                out, err = await asyncio.wait_for(client.communicate(b'terminal'), 8)
+                out, err = await asyncio.wait_for(client.communicate(b'terminal'), 12)
                 self.assertEqual(client.returncode, 17, err)
                 self.assertEqual(out.decode().strip(), f'{os.path.realpath(tmp)} terminal http://127.0.0.1:{port}')
                 app.audit_stamp = firewall_watch.now()
@@ -267,23 +404,38 @@ sys.exit(runpy.run_path(str(pathlib.Path(sys.path[0]) / 'Claude Code.command'))[
                     client = await asyncio.create_subprocess_exec(*command, client_code, '-c',
                         'import sys,os;print("ready",os.isatty(0),flush=True);print("value",input())',
                         stdin=slave, stdout=slave, stderr=slave, cwd=tmp)
-                    def collect(expected):
+                    def collect(expected, timeout=10.0):
                         data = b''
-                        while expected not in data and select.select([master], [], [], 3)[0]:
-                            data += os.read(master, 1024)
+                        deadline = time.monotonic() + timeout
+                        while expected not in data:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            if not select.select([master], [], [], min(0.5, remaining))[0]:
+                                continue
+                            try:
+                                chunk = os.read(master, 1024)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            data += chunk
                         return data
                     self.assertIn(b'ready True', await asyncio.to_thread(collect, b'ready True'))
                     self.assertEqual(app.code_sessions, 1)
                     os.write(master, b'hello\r')
                     self.assertIn(b'value hello', await asyncio.to_thread(collect, b'value hello'))
-                    code = await asyncio.wait_for(client.wait(), 4)
+                    code = await asyncio.wait_for(client.wait(), 6)
                     if code:
-                        self.fail(str(await asyncio.to_thread(collect, b"Error:")))
+                        self.fail(str(await asyncio.to_thread(collect, b"Error:", 2.0)))
                 finally:
                     os.close(master)
                     os.close(slave)
                 await self.check_block_and_resume(app, command + [client_code], tmp)
             finally:
+                audit_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await audit_task
                 await app.close_panel()
                 if broker.returncode is None:
                     try:

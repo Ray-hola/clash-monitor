@@ -402,6 +402,33 @@ def confirm(support, running, check):
 
 
 @contextlib.contextmanager
+def native_source(installed, directory, support):
+    """Do not activate a legacy download over a signed native installation."""
+    root = storage(support)
+    with locked(root):
+        active = receipt(root)
+        pending = receipt(root, 'pending')
+        if requested_rollback(root, active, pending):
+            # Only a separately confirmed rollback may unpack an archive.
+            with selected_source(installed, directory, root) as selected:
+                yield selected
+            return
+        mirror = directory / 'Claude.app'
+        if os.path.lexists(mirror):
+            before = version(mirror)
+            runtime.verify_desktop(directory / runtime.MAIN)
+            if version(mirror) != before or (active and number(before) < number(active['version'])):
+                raise UpdateError('Claude 版本变化或低于已验证版本，未替换应用')
+            yield mirror
+            return
+        if active or pending or installed is None:
+            raise UpdateError('未找到受保护的 Claude，已停止启动，未自动重新安装')
+        # First enrolment only, from an already installed, verified app.
+        runtime.verify_desktop(installed / 'Contents/MacOS/Claude')
+        yield installed
+
+
+@contextlib.contextmanager
 def source(installed, directory, support):
     """Called with the protected group and the desktop launch lock held."""
     root = storage(support)
@@ -455,7 +482,9 @@ def update_error(exc):
 
 
 class Updater:
-    def __init__(self):
+    def __init__(self, *, native=False):
+        self.native = native
+        self.verified_version = ''
         self.state = dict(phase='idle')
         self.task = None
         self.cancelled = False
@@ -463,6 +492,8 @@ class Updater:
     def start(self, app, support, installed, prepare, rollback=False):
         if self.task and not self.task.done():
             return
+        if self.native and prepare:
+            raise UpdateError('请在 Claude 的应用菜单中检查更新，Monitor 不会下载或替换应用')
         approved = self.state.get('latest') if prepare else None
         restore = self.state.get('previous') if rollback else None
         if rollback and not restore:
@@ -502,6 +533,19 @@ class Updater:
         try:
             valid()
             root = storage(support)
+            if self.native and not restore:
+                current = receipt(root)
+                pending = receipt(root, 'pending')
+                previous = receipt(root, 'previous')
+                details.update(original=self.verified_version, previous=previous['version'] if previous else '')
+                if requested_rollback(root, current, pending):
+                    intact(root, 'pending', pending)
+                    valid()
+                    report('prepared', '已验证回滚包，下次受保护启动时切换。', cached=pending['version'])
+                else:
+                    valid()
+                    report('native', '在 Claude 菜单中选择“检查更新…”。更新后从受保护入口打开，启动前会复核签名。')
+                return
             current = receipt(root, for_download=True)
             pending = receipt(root, 'pending', for_download=True)
             previous = receipt(root, 'previous')
