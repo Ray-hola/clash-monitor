@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-bundle:
+    name: Rust Tests, License Audit, Signed Bundle & Parity
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            cm-proto/target
+            server-rs/target
+            checks-rs/target
+            gateway-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run Rust unit & integration tests (-D warnings, --locked)
+        run: |
+          SDKROOT="$(/bin/bash scripts/macos-sdk.sh)"
+          export SDKROOT
+          RUSTFLAGS="-D warnings" cargo test --manifest-path cm-proto/Cargo.toml --locked
+          RUSTFLAGS="-D warnings" cargo test --manifest-path server-rs/Cargo.toml --locked
+          RUSTFLAGS="-D warnings" cargo test --manifest-path checks-rs/Cargo.toml --locked
+          RUSTFLAGS="-D warnings" cargo test --manifest-path gateway-rs/Cargo.toml --locked
+
+      - name: Verify zero copyleft (GPL/LGPL/AGPL/MPL) dependencies
+        run: |
+          cargo metadata --manifest-path gateway-rs/Cargo.toml --locked --filter-platform aarch64-apple-darwin --format-version 1 | python3 -c '
+          import json, re, sys
+          pkgs = json.load(sys.stdin)["packages"]
+          bad = [(p["name"], p["version"], str(p.get("license") or "")) for p in pkgs if re.search(r"\b(GPL|LGPL|AGPL|MPL)\b", str(p.get("license") or ""), re.I)]
+          print(f"total_deps={len(pkgs)} forbidden_copyleft={len(bad)}")
+          for item in bad:
+              print("FORBIDDEN:", item)
+          sys.exit(1 if bad else 0)
+          '
+
+      - name: Build signed zero-Python macOS app bundles
+        run: CFC_CM_CORE_ONLY=1 bash build.sh
+
+      - name: Audit signatures, embedded Python files, and /Users/ path leaks
+        run: |
+          codesign --verify --deep --strict "build/Clash Monitor.app" "build/Clash Monitor Checks.app" "build/Claude Gateway.app"
+          PY_COUNT=$(find "build/Clash Monitor.app" "build/Clash Monitor Checks.app" "build/Claude Gateway.app" -name "*.py" | wc -l | tr -d ' ')
+          echo "EMBEDDED_PY=$PY_COUNT"
+          test "$PY_COUNT" -eq 0
+          for B in \
+            "build/Clash Monitor.app/Contents/MacOS/cfc-gateway" \
+            "build/Clash Monitor.app/Contents/MacOS/cfc-cli" \
+            "build/Clash Monitor.app/Contents/MacOS/cfc-checks" \
+            "build/Clash Monitor.app/Contents/MacOS/cm-helper" \
+            "build/cm-server"; do
+            C=$(strings "$B" | grep -c "/Users/" || true)
+            echo "USERS_LEAK $(basename "$B")=$C"
+            test "$C" -eq 0
+          done
+
+      - name: Run Python regression & gateway semantic parity suites
+        run: |
+          python3 -B -m unittest discover -s tests -p test_failover.py
+          python3 -IB tests/run_setup_flow.py
+          python3 -IB tests/test_m4_bundle_and_070.py
+          python3 -IB tests/compare_gateway.py
+
+  real-server-interop:
+    name: Real Upstream Interop (Xray + sing-box + Hysteria2 + TUIC)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & gateway target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gateway-rs/target
+          key: ${{ runner.os }}-interop-cargo-${{ hashFiles('gateway-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-interop-cargo-
+
+      - name: Install real upstream proxy servers via Homebrew
+        run: |
+          brew install xray sing-box hysteria
+          xray version
+          sing-box version
+          hysteria version
+
+      - name: Build release cfc-gateway and cfc-cli
+        run: |
+          SDKROOT="$(/bin/bash scripts/macos-sdk.sh)"
+          export SDKROOT
+          cargo build --manifest-path gateway-rs/Cargo.toml --release --locked --bins
+
+      - name: Run 21-protocol real-server interoperability matrix
+        run: python3 -B scripts/interop_real_servers.py
