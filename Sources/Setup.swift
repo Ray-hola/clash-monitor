@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import Darwin
 import Foundation
 
 // These results are presentation hints only. Admission always uses the live gateway.
@@ -10,10 +12,24 @@ struct SetupReport: Decodable, Equatable {
     let enrolled: Bool
     let desktopManaged: Bool
     let checks: Bool
+    let builtinConfigured: Bool?
+
+    init(proxy: String, managed: Bool, cli: String, santa: String,
+         enrolled: Bool, desktopManaged: Bool, checks: Bool,
+         builtinConfigured: Bool? = nil) {
+        self.proxy = proxy
+        self.managed = managed
+        self.cli = cli
+        self.santa = santa
+        self.enrolled = enrolled
+        self.desktopManaged = desktopManaged
+        self.checks = checks
+        self.builtinConfigured = builtinConfigured
+    }
 }
 
 struct SetupItem: Identifiable {
-    enum Action { case tools, download, openVerge, sample, endpoint, access, enroll, authorize, resume, guide }
+    enum Action { case download, openVerge, openProxy, sample, endpoint, access, enroll, authorize, resume, guide }
     let id: String
     let title: String
     let detail: String
@@ -43,47 +59,107 @@ struct SetupState {
 
     static let bundledSanta = Bundle.main.url(forResource: "santa-2026.11", withExtension: "pkg", subdirectory: "Installers")
 
+    static let santaExpectedSize: Int64 = 58_524_602
+    static let santaExpectedSHA256 = "c72408b27bc6d1e03ba04e1636a76b68b59be2fa462d3ff02e216caf3867bf22"
+    static let santaTeamID = "ZMCG7MLDV9"
+
     // Same pinned size, digest, signer and macOS security assessment as the
     // protected downloader. A local package never turns on network access.
     static func verifyInstaller(_ file: URL) -> Bool {
-        guard let resources = Bundle.main.resourceURL, file == bundledSanta else { return false }
-        let script = """
-        import sys
-        from pathlib import Path
-        root = Path(sys.argv[1])
-        if root.resolve(strict=True) != root:
-            raise SystemExit(1)
-        sys.path.insert(0, str(root))
-        import delivery
-        package = root / 'Installers' / delivery.SANTA_FILE
-        if package != Path(sys.argv[2]) or package.resolve(strict=True) != package:
-            raise SystemExit(1)
-        delivery.verify_santa(package)
-        """
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        task.arguments = ["-IB", "-c", script, resources.path, file.path]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return false }
-        task.waitUntilExit()
-        return task.terminationStatus == 0
+        guard let bundled = bundledSanta, file == bundled else { return false }
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size == santaExpectedSize else {
+            return false
+        }
+        var hasher = SHA256()
+        var total: Int64 = 0
+        do {
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                total += Int64(chunk.count)
+                if total > santaExpectedSize { return false }
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return false
+        }
+        guard total == santaExpectedSize else { return false }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard digest == santaExpectedSHA256 else { return false }
+
+        guard let pkgResult = runChecked("/usr/sbin/pkgutil", ["--check-signature", file.path],
+                                         timeout: 40, captureStdout: true),
+              pkgResult.status == 0 else {
+            return false
+        }
+        let pattern = #"^\s*1\.\s*Developer ID Installer: [^\r\n]+ \("# + santaTeamID + #"\)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]),
+              regex.firstMatch(in: pkgResult.stdout,
+                               range: NSRange(pkgResult.stdout.startIndex..., in: pkgResult.stdout)) != nil else {
+            return false
+        }
+
+        guard let spctlResult = runChecked("/usr/sbin/spctl", ["--assess", "--type", "install", file.path],
+                                           timeout: 60),
+              spctlResult.status == 0 else {
+            return false
+        }
+        return true
     }
 
-    // Don't launch the system Python stub before checking for Command Line Tools.
+    private static func runChecked(_ executable: String, _ arguments: [String],
+                                   timeout: TimeInterval, captureStdout: Bool = false) -> (status: Int32, stdout: String)? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin", "LC_ALL": "C"]
+        let outPipe = captureStdout ? Pipe() : nil
+        p.standardOutput = outPipe ?? FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        var stdoutData = Data()
+        let group = DispatchGroup()
+        if let outPipe {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while p.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        if p.isRunning {
+            p.terminate()
+            _ = group.wait(timeout: .now() + 1)
+            return nil
+        }
+        _ = group.wait(timeout: .now() + 1)
+        return (p.terminationStatus, String(data: stdoutData, encoding: .utf8) ?? "")
+    }
+
     static func runtimeAvailable() -> Bool {
-        for (file, args) in [("/usr/bin/xcode-select", ["-p"]),
-                             ("/usr/bin/python3", ["-IB", "-c", "import sys; sys.exit(sys.version_info < (3,9))"])] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: file)
-            p.arguments = args
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { return false }
-            let deadline = ProcessInfo.processInfo.systemUptime + 5
-            while p.isRunning && ProcessInfo.processInfo.systemUptime < deadline { Thread.sleep(forTimeInterval: 0.03) }
-            if p.isRunning { p.terminate(); return false }
-            if p.terminationStatus != 0 { return false }
+        // Non-.app test harnesses (such as SetupFlow) do not ship an embedded app bundle.
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return true }
+        let fm = FileManager.default
+        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents", isDirectory: true)
+        let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+        for name in ["cfc-gateway", "cfc-checks", "cm-helper"] {
+            let path = macOS.appendingPathComponent(name).path
+            guard (try? fm.attributesOfItem(atPath: path)[.type] as? FileAttributeType) == .typeRegular,
+                  fm.isExecutableFile(atPath: path) else {
+                return false
+            }
+        }
+        let dylib = contents.appendingPathComponent("Frameworks/CMStatus.dylib").path
+        guard (try? fm.attributesOfItem(atPath: dylib)[.type] as? FileAttributeType) == .typeRegular,
+              fm.isReadableFile(atPath: dylib) else {
+            return false
         }
         return true
     }
@@ -185,10 +261,10 @@ extension GuardModel {
         var todo = [SetupItem]()
         var done = [String]()
         if setup.runtime == false {
-            return ([SetupItem("python", "安装命令行工具", "网关需要系统 Python 3.9 或更高版本。安装完成后回到这里继续。", .tools)], [])
+            return ([SetupItem("runtime", "原生核心不可用", "应用包内缺少原生核心组件，请重新安装完整版 Claude Monitor。", .guide)], [])
         }
         guard setup.runtime == true else { return ([], []) }
-        done.append("系统 Python")
+        done.append("原生核心")
         if fatal {
             return ([SetupItem("fatal", "网关未启动", reason)], done)
         }
@@ -197,18 +273,33 @@ extension GuardModel {
             return (todo, done)
         }
         if report.checks { done.append("检测组件和辅助入口") }
-        else { todo.append(SetupItem("checks", "组件缺失或版本不一致", "请从同一版本的安装包重新安装三个应用。", .guide)) }
+        else { todo.append(SetupItem("checks", "组件缺失或版本不一致", "请从同一版本的 Claude Monitor 安装包重新安装三个应用。", .guide)) }
 
-        let internalProxy = managed || report.managed
-        let portName = internalProxy ? "内置代理" : "7893 专用入口"
-        if report.proxy == "controller" {
+        let internalProxy = hasLiveStatus ? managed : (managed || report.managed)
+        let effectiveBuiltinConfigured = proxyStatus?.builtinConfigured ?? report.builtinConfigured
+        let portName = internalProxy ? "内置 Airlock 内核" : "7893 专用入口"
+        if internalProxy && effectiveBuiltinConfigured == false {
+            todo.append(SetupItem("config", "导入内置代理配置", "已选择内置 Airlock 内核模式，但尚未导入节点配置。请前往「代理」页面导入 airlock://、cm://、client-profile.json 或本地配置。", .openProxy))
+        } else if report.proxy == "controller" {
             if internalProxy {
-                todo.append(SetupItem("controller", "等待内置 Mihomo", "启用系统保护后自动检查内置代理。"))
+                todo.append(SetupItem("controller", "等待内置代理内核", "启用系统保护后自动核验内置代理内核。"))
+            } else if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "io.github.clash-verge-rev.clash-verge-rev") == nil {
+                todo.append(SetupItem(
+                    "controller",
+                    "配置代理（内置 Airlock 或 Clash Verge）",
+                    "未检测到 Clash Verge Rev。可直接前往「代理」页面导入 Airlock 纯 Rust 安全内核节点，无需安装第三方代理软件；也可选择安装并运行 Clash Verge Rev。",
+                    .openProxy
+                ))
             } else {
-                todo.append(SetupItem("controller", "连接 Clash Verge Rev", "尚未连接到本机控制服务。打开应用，确认代理内核正在运行。", .openVerge))
+                todo.append(SetupItem(
+                    "controller",
+                    "连接 Clash Verge Rev",
+                    "尚未连接到本机控制服务。打开 Clash Verge Rev 确认代理内核正在运行，或前往「代理」页面改用内置 Airlock 内核。",
+                    .openVerge
+                ))
             }
         } else {
-            done.append(internalProxy ? "内置控制器" : "Clash Verge Rev")
+            done.append(internalProxy ? "自研安全内核" : "Clash Verge Rev")
             if tun { done.append(internalProxy ? "应用隔离" : "TUN 与自动路由") }
             else {
                 todo.append(SetupItem("tun", internalProxy ? "检查应用隔离" : "开启 TUN 和自动路由",
@@ -217,10 +308,10 @@ extension GuardModel {
             switch report.proxy {
             case "ok": done.append(portName)
             case "config":
-                todo.append(SetupItem("config", "检查代理配置文件", internalProxy ? "未能读取内置代理的运行配置。" :
-                    "未找到 Clash Verge 运行配置或当前用户没有读取权限。请核对配置和访问权限。", internalProxy ? nil : .openVerge))
-            case "ruby":
-                todo.append(SetupItem("ruby", "缺少系统 Ruby", "读取 Clash 配置需要 /usr/bin/ruby。请检查 macOS 运行环境。", .guide))
+                todo.append(SetupItem("config", internalProxy ? "导入内置代理配置" : "检查代理配置文件",
+                    internalProxy ? "尚未配置或未能读取内置代理的运行配置。请前往「代理」页面导入或检查配置。" :
+                    "未找到 Clash Verge 运行配置或当前用户没有读取权限。请核对配置和访问权限。",
+                    internalProxy ? .openProxy : .openVerge))
             case "listener":
                 todo.append(SetupItem("listener", portName + "未监听", "已验证配置，但无法连接本机端口。请检查内核是否已加载配置。", internalProxy ? nil : .openVerge))
             default:
@@ -231,7 +322,7 @@ extension GuardModel {
 
         if report.cli == "ok" { done.append("claude-guard") }
         else if report.cli == "location" {
-            todo.append(SetupItem("location", "确认应用位置", "请将三个应用一起放进当前用户的 ~/Applications，再从那里打开。", .guide))
+            todo.append(SetupItem("location", "确认应用位置", "请将 Claude Monitor 的三个应用一起放进当前用户的 ~/Applications，再从那里打开。", .guide))
         } else {
             todo.append(SetupItem("cli", "检查终端快捷入口", "未覆盖已有命令或异常目录。仍可从概览启动 Claude Code。", .guide))
         }

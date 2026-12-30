@@ -3,6 +3,9 @@ import AppKit
 
 enum ConsolePage: String, CaseIterable, Identifiable {
     case protection = "概览"
+    case proxy = "代理"
+    case traffic = "流量监控"
+    case slotsHygiene = "槽位与养护"
     case enforcement = "启动保护"
     case updates = "软件更新"
     case claude = "Claude 检测"
@@ -12,6 +15,9 @@ enum ConsolePage: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .protection: return "square.grid.2x2.fill"
+        case .proxy: return "arrow.triangle.swap"
+        case .traffic: return "shield.lefthalf.filled"
+        case .slotsHygiene: return "square.stack.3d.up.fill"
         case .enforcement: return "lock.shield"
         case .updates: return "arrow.triangle.2.circlepath"
         case .claude: return "waveform.path.ecg"
@@ -106,12 +112,15 @@ struct ConsoleView: View {
             HStack(spacing: 9) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 37, height: 37)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Clash Monitor").font(.system(size: 15, weight: .semibold))
+                    Text("Claude Monitor").font(.system(size: 15, weight: .semibold))
                     Text(version).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
             }.padding(.leading, 6).padding(.bottom, 19)
             group("控制台")
             NavItem(item: .protection, model: model)
+            NavItem(item: .proxy, model: model)
+            NavItem(item: .traffic, model: model)
+            NavItem(item: .slotsHygiene, model: model)
             NavItem(item: .enforcement, model: model)
             NavItem(item: .updates, model: model)
             group("网络诊断").padding(.top, 18)
@@ -144,10 +153,12 @@ struct ConsoleView: View {
         HStack(spacing: 10) {
             Text(page.rawValue).font(.system(size: 23, weight: .bold)).accessibilityAddTraits(.isHeader)
             Spacer()
-            Button { proxy.toggle() } label: {
-                Label("代理", systemImage: "arrow.triangle.swap").labelStyle(.titleAndIcon)
-            }.help("查看代理路径与断网控制")
-                .popover(isPresented: $proxy, arrowEdge: .bottom) { ProxyDetails(model: model) }
+            if page != .proxy {
+                Button { proxy.toggle() } label: {
+                    Label("代理", systemImage: "arrow.triangle.swap").labelStyle(.titleAndIcon)
+                }.help("查看代理路径与断网控制")
+                    .popover(isPresented: $proxy, arrowEdge: .bottom) { ProxyDetails(model: model, isPresented: $proxy) }
+            }
             if page != .setup || (model.firewall && !model.manual) { GatewayButton(model: model) }
         }.controlSize(.large).frame(maxWidth: ConsoleLayout.contentWidth)
             .padding(.horizontal, ConsoleLayout.gutter).padding(.top, 19).padding(.bottom, 12)
@@ -161,6 +172,9 @@ struct ConsoleView: View {
                 top
                 ZStack {
                     if page == .protection { Dashboard(model: model) }
+                    if page == .proxy { ProxyPage(store: model.proxyStore) }
+                    if page == .traffic { TrafficPage(store: model.trafficStore) }
+                    if page == .slotsHygiene { SlotsAndHygieneView(store: model.slotsStore) }
                     if page == .enforcement { Enforcement(model: model) }
                     if page == .updates { UpdatesPane(model: model) }
                     if page == .setup { SetupPage(model: model) }
@@ -175,6 +189,7 @@ struct ConsoleView: View {
     }
 
     private func select(_ page: ConsolePage) {
+        if page == .proxy { proxy = false }
         guard page.isCheck else { return }
         openedChecks = true
         model.checks.startIfNeeded()
@@ -204,11 +219,12 @@ private struct GatewayButton: View {
 
 private struct ProxyDetails: View {
     @ObservedObject var model: GuardModel
+    @Binding var isPresented: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack { Text("代理路径").font(.headline); Spacer(); Indicator(label: model.ready ? "已连接" : "已阻断", ok: model.ready) }
             row("应用网关", model.port > 0 ? "127.0.0.1:\(model.port)" : "等待启动")
-            row(model.managed ? "内置 Mihomo" : "Clash 入口", "127.0.0.1:\(model.upstream)")
+            row(model.managed ? "Airlock 安全内核" : "Clash 入口", model.managed ? "进程内直连" : "127.0.0.1:\(model.upstream)")
             if let mode = model.routeInfo["mode"], let active = model.routeInfo["active"] {
                 row(mode, active)
                 if let members = model.routeInfo["members"] {
@@ -223,8 +239,15 @@ private struct ProxyDetails: View {
             row("网络接口", model.tunDevice.isEmpty ? "等待检测" : model.tunDevice)
             row("进程核验", "\(model.auditedProcesses) 个")
             Text(model.tunReason).foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
-            HStack { Button("重新检测") { model.send("resume") }.disabled(model.manual || !model.firewall)
-                Spacer(); GatewayButton(model: model) }
+            HStack(spacing: 8) {
+                Button("重新检测") { model.send("resume") }.disabled(model.manual || !model.firewall)
+                Button("管理代理…") {
+                    isPresented = false
+                    model.selectedPage = .proxy
+                }
+                Spacer(minLength: 4)
+                GatewayButton(model: model)
+            }
         }.padding(20).frame(width: 334)
     }
     private func row(_ title: String, _ value: String) -> some View {
@@ -632,7 +655,7 @@ private struct UpdatesPane: View {
                 Image(nsImage: desktop ? gatewayIcon : NSApp.applicationIconImage)
                     .resizable().frame(width: 48, height: 48)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(desktop ? "Claude Desktop" : "Clash Monitor").font(.system(size: 16, weight: .semibold))
+                    Text(desktop ? "Claude Desktop" : "Claude Monitor").font(.system(size: 16, weight: .semibold))
                     HStack(spacing: 8) {
                         Text(current.isEmpty ? "等待核验版本" : "版本 " + current)
                         if available {
@@ -741,7 +764,7 @@ private struct Enforcement: View {
             VStack(alignment: .leading, spacing: ConsoleLayout.sectionGap) {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        SectionTitle("打开 Clash Monitor 时自动自检并监控")
+                        SectionTitle("打开 Claude Monitor 时自动自检并监控")
                         Spacer()
                         Toggle("自动自检", isOn: $autoProtect).toggleStyle(.switch).labelsHidden()
                     }
@@ -802,7 +825,7 @@ private struct Enforcement: View {
                 }
                 VStack(alignment: .leading, spacing: 12) {
                     SectionTitle("系统权限与范围").foregroundStyle(.primary)
-                    Text("Santa 需要端点安全扩展与完全磁盘访问权限。监控模式会观察全机程序启动，Clash Monitor 只添加 Claude 规则，不配置云同步。")
+                    Text("Santa 需要端点安全扩展与完全磁盘访问权限。监控模式会观察全机程序启动，Claude Monitor 只添加 Claude 规则，不配置云同步。")
                     Text("未签名、改签名、解释器脚本、系统代发和非 TCP / UDP 流量没有完整覆盖。扩展停用时，外部启动可能绕过网关。")
                     if serviceReady && model.santaEnabled {
                         HStack {
@@ -929,7 +952,7 @@ private struct SetupPage: View {
                 do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
                 guard NSApp.isActive, model.setup.runtime == true else { continue }
                 if model.setupItems.pending.contains(where: {
-                    ["controller", "config", "listener", "route", "extension", "service", "santa", "ruby"].contains($0.id)
+                    ["controller", "config", "listener", "route", "extension", "service", "santa"].contains($0.id)
                 }) { model.refreshSetup() }
             }
         }
@@ -937,13 +960,14 @@ private struct SetupPage: View {
 
     @ViewBuilder private func control(_ action: SetupItem.Action) -> some View {
         switch action {
-        case .tools:
-            Button("安装命令行工具") {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
-                p.arguments = ["--install"]
-                do { try p.run(); aid = "完成系统安装后，请返回这里重新检测。" }
-                catch { aid = "无法打开系统安装程序，请检查 Xcode 命令行工具。" }
+        case .openProxy:
+            VStack(alignment: .trailing, spacing: 6) {
+                Button("前往代理页面") { model.selectedPage = .proxy }
+                    .buttonStyle(.borderedProminent)
+                if !model.managed && verge == nil {
+                    Link("获取 Clash Verge ↗", destination: URL(string: "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest")!)
+                        .font(.caption)
+                }
             }
         case .download:
             VStack(alignment: .trailing, spacing: 6) {
@@ -956,9 +980,20 @@ private struct SetupPage: View {
             }
         case .openVerge:
             if let url = verge {
-                Button("打开 Clash Verge") { NSWorkspace.shared.open(url) }
+                VStack(alignment: .trailing, spacing: 6) {
+                    Button("打开 Clash Verge") { NSWorkspace.shared.open(url) }
+                    Button("改用内置 Airlock 内核") { model.selectedPage = .proxy }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(Ink.accent(scheme))
+                }
             } else {
-                Link("获取 Clash Verge ↗", destination: URL(string: "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest")!)
+                VStack(alignment: .trailing, spacing: 6) {
+                    Button("配置内置 Airlock 内核") { model.selectedPage = .proxy }
+                        .buttonStyle(.borderedProminent)
+                    Link("获取 Clash Verge ↗", destination: URL(string: "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest")!)
+                        .font(.caption)
+                }
             }
         case .sample:
             Button("复制配置示例") {

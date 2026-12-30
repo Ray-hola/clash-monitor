@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "status": "pending_offline_pin_verification",
+  "component": "mihomo",
+  "license": "GPL-3.0-only",
+  "geo_mode": "V0_zero_geo",
+  "geo_assets": [],
+  "geo_fallback_modes": [
+    "V1_cleanroom_empty_mmdb_stub",
+    "V2_minimal_gplv3_skip_geo_patch"
+  ],
+  "requires_geo_files": false,
+  "upstream": {
+    "repository": "MetaCubeX/mihomo",
+    "url": "https://github.com/MetaCubeX/mihomo",
+    "tag": null,
+    "commit_sha": null,
+    "commit_utc_iso8601": null
+  },
+  "build": {
+    "platform": "darwin/arm64",
+    "goos": "darwin",
+    "goarch": "arm64",
+    "cgo_enabled": 0,
+    "env": {
+      "CGO_ENABLED": "0",
+      "GOOS": "darwin",
+      "GOARCH": "arm64"
+    },
+    "go_version": null,
+    "go_mod": "vendor",
+    "trimpath": true,
+    "build_tags": [],
+    "forbidden_tags": [
+      "with_gvisor"
+    ],
+    "ldflags": [
+      "-s",
+      "-w",
+      "-buildid="
+    ],
+    "ldflags_x_templates": [
+      "-X github.com/metacubex/mihomo/constant.Version={tag}",
+      "-X github.com/metacubex/mihomo/constant.BuildTime={commit_utc_iso8601}"
+    ],
+    "upx_enabled": false,
+    "codesign": {
+      "mode": "adhoc",
+      "command": [
+        "/usr/bin/codesign",
+        "--force",
+        "--sign",
+        "-"
+      ]
+    }
+  },
+  "binary": {
+    "arch": "arm64",
+    "bundle_relpath": "Clash Monitor.app/Contents/Helpers/mihomo",
+    "unsigned_sha256": null,
+    "signed_sha256": null,
+    "cm_helper_compile_env": "CM_MIHOMO_SHA256",
+    "target_lite_zip_bytes": 33554432,
+    "max_lite_zip_bytes": 67108864
+  },
+  "gplv3_section_6": {
+    "clause": "GPL-3.0-only §6(d)",
+    "license": "GPL-3.0-only",
+    "corresponding_source_tarball": {
+      "filename_template": "mihomo-{tag}-{shortsha}-corresponding-source.tar.gz",
+      "filename": null,
+      "sha256": null,
+      "size_bytes": null,
+      "manifest_filename": "SHA256SUMS-Mihomo-Source.txt",
+      "signature_filename": "SHA256SUMS-Mihomo-Source.txt.sig",
+      "separate_from_primary_sha256sums": true,
+      "required_contents": [
+        "upstream_source_tree",
+        "vendor/",
+        "build-mihomo.sh",
+        "BUILD-INFO.json",
+        "LICENSE",
+        "MIHOMO-THIRD-PARTY-NOTICES.txt"
+      ],
+      "offline_retention_years": 3
+    },
+    "bundle_notices_dir": "Clash Monitor.app/Contents/Resources/Mihomo",
+    "bundle_notice_files": [
+      "LICENSE",
+      "MIHOMO-SOURCE.txt",
+      "MIHOMO-THIRD-PARTY-NOTICES.txt"
+    ]
+  }
+}

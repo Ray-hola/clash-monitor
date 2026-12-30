@@ -49,10 +49,24 @@ import WebKit
     }
 
     func updateGateway(_ value: [String: Any]) {
-        gateway = ["op": "gateway", "ready": value["ready"] as? Bool ?? false,
+        var payload: [String: Any] = ["op": "gateway", "ready": value["ready"] as? Bool ?? false,
             "firewall": value["firewall"] as? Bool ?? false, "manual": value["manual"] as? Bool ?? false,
             "tun": value["tun"] as? Bool ?? false, "vpn": value["vpn"] as? Bool ?? false,
+            "managed": value["managed"] as? Bool ?? false,
             "port": value["port"] as? Int ?? 0, "reason": value["reason"] as? String ?? "等待网关状态"]
+        if let internalPort = value["internal_port"] as? Int, internalPort > 0 && internalPort <= 65535 {
+            payload["internal_port"] = internalPort
+        }
+        if let internalToken = value["internal_token"] as? String, !internalToken.isEmpty {
+            payload["internal_token"] = internalToken
+            if !(value["proxy_auth"] is [String: Any]) {
+                payload["proxy_auth"] = ["user": "checks", "pass": internalToken]
+            }
+        }
+        if let proxyAuth = value["proxy_auth"] as? [String: Any] {
+            payload["proxy_auth"] = proxyAuth
+        }
+        gateway = payload
         if let gateway { send(gateway) }
     }
     func status() -> [String: Any] { ["event": "status", "ready": ready, "port": port, "reason": reason, "needs_protection": needsProtection] }
@@ -85,6 +99,22 @@ import WebKit
     }
 }
 
+@MainActor private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 @MainActor final class LocalPages: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     let webView: WKWebView
     private weak var model: ChecksModel?
@@ -98,7 +128,7 @@ import WebKit
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.underPageBackgroundColor = NSColor.windowBackgroundColor
         super.init()
-        configuration.userContentController.add(self, name: "cfc")
+        webView.configuration.userContentController.add(WeakScriptMessageHandler(self), name: "cfc")
         webView.navigationDelegate = self; webView.uiDelegate = self
         webView.allowsLinkPreview = false
     }

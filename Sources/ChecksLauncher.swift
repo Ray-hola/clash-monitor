@@ -7,7 +7,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
             .appendingPathComponent("Applications/Clash Monitor.app")
         guard FileManager.default.fileExists(atPath: dashboard.path),
               let url = URL(string: "clashforclaude://checks") else {
-            showError("找不到 Clash Monitor。请重新安装统一网关。")
+            showError("找不到 Claude Monitor。请重新安装统一网关。")
             return
         }
         let configuration = NSWorkspace.OpenConfiguration()
